@@ -8,6 +8,7 @@ import LandingPage from "./pages/LandingPage";
 
 const LoginPage = lazy(() => import("./pages/Login"));
 const RegisterPage = lazy(() => import("./pages/Register"));
+const VerifyEmail = lazy(() => import("./pages/VerifyEmail"));
 const ExamInvite = lazy(() => import("./pages/ExamInvite"));
 const ExamRoom = lazy(() => import("./pages/ExamRoom"));
 const Overview = lazy(() => import("./pages/Overview"));
@@ -21,6 +22,9 @@ const MyGrades = lazy(() => import("./pages/MyGrades"));
 const MessagesPage = lazy(() => import("./pages/MessagesPage"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const RefundPolicy = lazy(() => import("./pages/RefundPolicy"));
+const PrivacyPolicy = lazy(() => import("./pages/PrivacyPolicy"));
+const KhokhaPreview = import.meta.env.DEV ? lazy(() => import("./pages/KhokhaConversationPreview")) : null;
+const Khokha3DPreview = import.meta.env.DEV ? lazy(() => import("./pages/Khokha3DPreview")) : null;
 
 function App() {
     return (
@@ -30,8 +34,12 @@ function App() {
                 {/* Public */}
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/register" element={<RegisterPage />} />
+                <Route path="/verify-email" element={<VerifyEmail />} />
                 <Route path="/" element={<LandingPage />} />
                 <Route path="/refund-policy" element={<RefundPolicy />} />
+                <Route path="/privacy-policy" element={<PrivacyPolicy />} />
+                {KhokhaPreview && <Route path="/preview/khokha" element={<KhokhaPreview />} />}
+                {Khokha3DPreview && <Route path="/preview/khokha-3d" element={<Khokha3DPreview />} />}
 
                 {/* Exam invite link — saves token, redirects to login or dashboard */}
                 <Route path="/exam/:token" element={<ExamInvite />} />

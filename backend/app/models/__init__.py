@@ -5,4 +5,13 @@ from app.models.exam_submission import ExamSubmission
 from app.models.exam_assignment import ExamAssignment
 
 from app.models.payment import Payment
+from app.models.billing_cancellation import BillingCancellationRequest
 from app.models.exam_session import ExamSession
+from app.models.grading_job import GradingJob
+from app.models.email_verification import EmailVerificationToken
+from app.models.face_check import FaceCheck
+from app.models.exam_sitting import ExamSitting
+from app.models.team_invitation import TeamInvitation
+from app.models.accommodation import BiometricPreference, ExamAccommodation
+from app.models.email_outbox import EmailOutbox, EmailDeliveryState
+from app.models.speech_usage import SpeechProviderControl, SpeechProviderUsage

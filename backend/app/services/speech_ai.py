@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 import warnings
+from app.core.speech_config import provider_name, groq_key, groq_settings, SpeechProviderError
 warnings.filterwarnings("ignore")
 
 
@@ -70,14 +71,21 @@ class SpeechAnalyzer:
 
     CPU_THREADS = _cpu_threads()
 
+    # CTranslate2 runs one transcription at a time per worker: with the default of 1, grading
+    # threads that call transcribe() together simply wait for each other. More workers give real
+    # parallelism at the cost of memory per worker — measure before raising it.
+    _num_workers_env = os.environ.get("WHISPER_NUM_WORKERS", "").strip()
+    NUM_WORKERS = int(_num_workers_env) if _num_workers_env.isdigit() else 1
+
     def __init__(self):
         self._model = None
         self._load_failed = False
         self._lock = threading.Lock()
-        self.filler_prompt = "اه يعني اممم طيب بصراحة خلاص كدة تمام ممم إه"
 
     @property
     def model(self):
+        if provider_name() != "local":
+            raise SpeechProviderError("local_speech_model_disabled_for_external_provider")
         # Submissions are graded in parallel worker threads, so two of them can reach an unloaded
         # model at the same moment. Without the lock both would load their own copy of Whisper —
         # two gigabytes each — and the second would quietly replace the first.
@@ -100,9 +108,10 @@ class SpeechAnalyzer:
                     device="cpu",
                     compute_type="int8",
                     cpu_threads=self.CPU_THREADS,
+                    num_workers=max(1, self.NUM_WORKERS),
                 )
                 self._load_failed = False
-                print(f"[SpeechAI] faster-whisper '{self.MODEL_SIZE}' loaded ({self.CPU_THREADS} threads).")
+                print(f"[SpeechAI] faster-whisper '{self.MODEL_SIZE}' loaded ({self.CPU_THREADS} threads, {max(1, self.NUM_WORKERS)} workers).")
                 break
             except Exception as e:
                 print(f"[SpeechAI] Load failed (attempt {attempt}): {e}")
@@ -117,18 +126,49 @@ class SpeechAnalyzer:
                     ) from e
 
     def is_ready(self) -> bool:
+        if provider_name() == "groq":
+            try:
+                groq_settings()
+                groq_key()
+                return True  # configured, not a network/quota health guarantee
+            except SpeechProviderError:
+                return False
         return self._model is not None
 
-    MAX_AI_AUDIO_SECONDS = 600  # Resource & compute spend limit: max 10 minutes per answer
+    def prepare(self):
+        if provider_name() == "groq":
+            groq_settings()
+            groq_key()
+        else:
+            _ = self.model
 
-    def _transcribe(self, audio_path: str, hint: str = "", word_timestamps: bool = False):
+    @property
+    def active_model(self):
+        return groq_settings().model if provider_name() == "groq" else self.MODEL_SIZE
+
+    MAX_AI_AUDIO_SECONDS = 120  # Entire exam <= 120 seconds; jobs further cap each question.
+
+    def _transcribe(self, audio_path: str, hint: str = "", word_timestamps: bool = False, language: str | None = None):
         """Run a transcription, return (full_text, segments_list, info)."""
-        prompt = (hint + " " + self.filler_prompt).strip()
-        language_hint = os.environ.get("WHISPER_LANGUAGE", "").strip() or None
+        # Dictation may supply short vocabulary context. Never prime a graded recording
+        # with its expected answer or filler words that could be counted against a student.
+        prompt = (hint or "").strip()[:500] or None
+        language_hint = language or os.environ.get("WHISPER_LANGUAGE", "").strip() or None
+        from app.core.media_limits import decode_audio_bounded
+        waveform = decode_audio_bounded(audio_path, self.MAX_AI_AUDIO_SECONDS)
+        # Digital silence must not turn into a guessed word or consume a paid request.
+        import numpy as np
+        if len(waveform) == 0 or float(np.max(np.abs(waveform))) < 0.0001:
+            from types import SimpleNamespace
+            return "", [], SimpleNamespace(language=language_hint)
+        if provider_name() == "groq":
+            from app.services.groq_speech import transcribe
+            return transcribe(waveform, hint=prompt or "", word_timestamps=word_timestamps, language=language_hint)
         segments_iter, info = self.model.transcribe(
-            audio_path,
+            waveform,
             language=language_hint,  # None lets Whisper detect Arabic/English automatically.
             initial_prompt=prompt,
+            temperature=0.0,           # no stochastic fallback changing a repeated grade
             word_timestamps=word_timestamps,
             vad_filter=True,            # skip pure-silence regions
             vad_parameters={"min_silence_duration_ms": 500},
@@ -143,12 +183,13 @@ class SpeechAnalyzer:
         text = " ".join(s.text.strip() for s in segments if s.text).strip()
         return text, segments, info
 
-    def transcribe_audio(self, audio_path: str, hint: str = "") -> str:
-        text, _segments, _info = self._transcribe(audio_path, hint, word_timestamps=False)
+    def transcribe_audio(self, audio_path: str, hint: str = "", *, language: str | None = None) -> str:
+        text, _segments, _info = self._transcribe(audio_path, hint, word_timestamps=False, language=language)
         return text
 
     def analyze_fluency(self, audio_path: str, hint: str = "") -> dict:
-        transcript, segments, _info = self._transcribe(audio_path, hint, word_timestamps=True)
+        # Keep the legacy argument for callers, but a model answer belongs only in NLP grading.
+        transcript, segments, _info = self._transcribe(audio_path, word_timestamps=True)
 
         if not transcript or not segments:
             return {

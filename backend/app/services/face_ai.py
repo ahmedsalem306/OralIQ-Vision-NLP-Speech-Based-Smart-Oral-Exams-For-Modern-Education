@@ -26,15 +26,28 @@ class FaceAnalyzer:
     # Total weighted penalty above this → "cheating suspected"
     CHEAT_THRESHOLD = 25
 
+    def describe_client_alerts(self, alerts: Dict[str, float]) -> str:
+        """
+        The browser's alerts as report text for a lecturer, explicitly marked as unverified
+        indicators. No score, no verdict: the student's own browser produced them (and can send
+        anything, or nothing), and gaze or a missing face for a moment are not proof of cheating.
+        """
+        details = [self._format_alert(k, float(v)) for k, v in (alerts or {}).items()
+                   if k in self.ALERT_WEIGHTS and isinstance(v, (int, float)) and float(v) >= 0.5]
+        if not details:
+            return "مؤشرات من متصفح الطالب (غير متحقق منها): لم يُبلَّغ عن شيء — وده مش دليل على عدم وجود مخالفات"
+        return "مؤشرات من متصفح الطالب (غير متحقق منها، للمراجعة فقط):\n" + "\n".join(f"  • {d}" for d in details)
+
     def calculate_cheat_score(self, alerts: Dict[str, float]) -> dict:
         """
-        Given alert durations (seconds) from the browser, calculate a cheat suspicion score.
+        Deprecated: scored browser-reported alerts, which the student controls. No longer used for
+        grading (see services/exam_evidence.py). No alerts means "no data", not a clean 100.
         """
         if not alerts:
             return {
-                "facial_score": 100.0,
+                "facial_score": None,
                 "is_suspicious": False,
-                "report": "لم يتم رصد أي مخالفات أثناء الامتحان"
+                "report": "لا توجد بيانات مراقبة",
             }
         
         # Calculate weighted penalty

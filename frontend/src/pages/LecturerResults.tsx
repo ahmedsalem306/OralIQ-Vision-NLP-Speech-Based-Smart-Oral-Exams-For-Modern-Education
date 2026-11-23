@@ -80,6 +80,27 @@ export default function LecturerResults() {
             .finally(() => setLoading(false));
     }, [l]);
     useEffect(() => { load(); }, [load]);
+    // Refresh pending rows without replacing the drawer or showing a loading screen.
+    const pendingIds = results.filter(r => r.grading_status === "queued" || r.grading_status === "processing").map(r => r.id).join(",");
+    useEffect(() => {
+        if (!pendingIds) return;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const refresh = async () => {
+            if (!document.hidden) {
+                const ids = pendingIds.split(",").map(Number);
+                for (let i = 0; i < ids.length && !cancelled; i += 4) {
+                    await Promise.allSettled(ids.slice(i, i + 4).map(async id => {
+                        const { data } = await api.get(`/exams/submissions/${id}/grading`);
+                        if (!cancelled) setResults(rows => rows.map(row => row.id === id ? { ...row, ...data, question_text: data.question_text ?? row.question_text, question_category: data.question_category ?? row.question_category } : row));
+                    }));
+                }
+            }
+            if (!cancelled) timer = setTimeout(refresh, 3000);
+        };
+        timer = setTimeout(refresh, 1500);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [pendingIds]);
     const hasData = !loading && !loadError && results.length > 0;
 
     const sorted = useMemo(

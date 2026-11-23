@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { Check, Plus, Mic, ShieldCheck, ShieldAlert, ScanFace, Inbox, ClipboardList, Lock, EyeOff, Lamp, MessagesSquare, HeartHandshake, PartyPopper } from "lucide-react";
 import { cn } from "../lib/utils";
 import VoiceEnrollmentModal from "../components/VoiceEnrollmentModal";
+import { AccommodationInbox } from "../components/AccommodationInbox";
 import api from "../lib/api";
 import { examTitleOf } from "../lib/types";
 import { useI18n } from "../i18n";
@@ -137,6 +138,7 @@ export default function Overview() {
                 />
 
                 <SubscriptionQuotaBar refreshTrigger={questions.length} />
+                <AccommodationInbox />
 
                 {results.length === 0 && (
                     <Panel className="mb-8">
@@ -261,7 +263,7 @@ export default function Overview() {
     const startExam = (token: string | null) => {
         if (!token) return;
         localStorage.setItem("pendingExamToken", token);
-        navigate("/exam/start");
+        navigate(`/exam/start?token=${encodeURIComponent(token)}`);
     };
 
     return (
@@ -354,6 +356,10 @@ export default function Overview() {
                                 <li key={a.id} className="flex flex-col gap-3 px-6 py-4.5 sm:flex-row sm:items-center sm:gap-5">
                                     <div className="min-w-0 flex-1">
                                         <p className="text-base font-extrabold leading-snug text-ink">{examTitleOf(a, l)}</p>
+                                        {(a.opens_at || a.closes_at) && <p className="mt-1 text-sm text-ink-2">
+                                            {l("من:", "From:")} {a.opens_at ? new Date(a.opens_at).toLocaleString(lang) : l("الآن", "Now")}
+                                            {" · "}{l("إلى:", "Until:")} {a.closes_at ? new Date(a.closes_at).toLocaleString(lang) : l("بدون موعد قفل", "No closing time")}
+                                        </p>}
                                         <p className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm font-bold text-ink-2">
                                             <span>{a.assigned_by_name || l("المحاضر", "Lecturer")}</span>
                                             <span>•</span>

@@ -1,7 +1,8 @@
 from typing import Generator, Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import jwt, JWTError
+import jwt
+from jwt import InvalidTokenError as JWTError
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from app.core import security
@@ -11,6 +12,9 @@ from app.models.user import User
 
 reusable_oauth2 = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_STR}/login/access-token"
+)
+optional_oauth2 = OAuth2PasswordBearer(
+    tokenUrl=f"{settings.API_V1_STR}/login/access-token", auto_error=False
 )
 
 def get_db() -> Generator:
@@ -25,9 +29,10 @@ def get_current_user(
 ) -> User:
     try:
         payload = jwt.decode(
-            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
+            token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM], options={"require": ["exp", "sub"]}
         )
         token_data = payload.get("sub")
+        token_version = payload.get("tv", 0)
     except (JWTError, ValidationError):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -46,6 +51,13 @@ def get_current_user(
     if not user.is_active:
         # A disabled account must lose access now, not when its 7-day token expires.
         raise HTTPException(status_code=401, detail="Inactive user")
+    try:
+        token_version = int(token_version or 0)
+    except (TypeError, ValueError):
+        token_version = -1
+    if token_version != int(user.token_version or 0):
+        # Issued before the account changed hands (e.g. its real owner proved the e-mail): void.
+        raise HTTPException(status_code=401, detail="الجلسة منتهية أو الحساب غير موجود — سجّل الدخول مرة أخرى")
     return user
 
 def get_current_active_user(
@@ -54,3 +66,11 @@ def get_current_active_user(
     if not current_user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
     return current_user
+
+
+def get_optional_user(
+    db: Session = Depends(get_db), token: Optional[str] = Depends(optional_oauth2)
+) -> Optional[User]:
+    if not token:
+        return None
+    return get_current_user(db=db, token=token)

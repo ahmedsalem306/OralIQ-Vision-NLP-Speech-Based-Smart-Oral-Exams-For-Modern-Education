@@ -20,6 +20,11 @@ except Exception:
 from dotenv import load_dotenv
 load_dotenv("local.env")
 
+import os
+# This launcher is the developer's machine by definition (auto-reload on). The app itself has no
+# default run mode, so say so here; an ENV set in the shell or in local.env still wins.
+os.environ.setdefault("ENV", "dev")
+
 import uvicorn
 
 if __name__ == "__main__":

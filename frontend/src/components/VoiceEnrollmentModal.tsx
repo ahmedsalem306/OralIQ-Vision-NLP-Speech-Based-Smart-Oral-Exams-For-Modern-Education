@@ -9,6 +9,7 @@ import { DrawnCheck } from "./motion";
 import { buildFaceEnrollForm } from "../lib/faceBiometrics";
 import { isAxiosError } from "axios";
 import { getApiErrorMessage } from "../lib/apiErrors";
+import { ExamPrivacyNotice } from "./ExamPrivacyNotice";
 
 interface VoiceEnrollmentModalProps {
     isOpen: boolean;
@@ -53,6 +54,11 @@ function EnrollmentFlow({
     const [faceModelsReady, setFaceModelsReady] = useState(false);
     const [camAttempt, setCamAttempt] = useState(0);
     const [consent, setConsent] = useState(false);
+    const [cameraReady, setCameraReady] = useState(false);
+    const [preferenceChosen, setPreferenceChosen] = useState(false);
+    const [gender, setGender] = useState(""); // UI choice only; not uploaded or stored
+    const [coveredMode, setCoveredMode] = useState(false);
+    const [savingPreference, setSavingPreference] = useState(false);
     const { l } = useI18n();
 
     const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -74,7 +80,7 @@ function EnrollmentFlow({
     // Stop camera/mic and timers when the flow closes (unmounts).
     useEffect(() => () => cleanup(), []);
 
-    // Face ID runs on the server (InsightFace) — no heavy browser models to preload
+    // Face ID runs on the server (YuNet/SFace); no face identity model in the browser.
     useEffect(() => {
         if (enrollPhase !== "face") return;
         let cancelled = false;
@@ -97,9 +103,11 @@ function EnrollmentFlow({
 
     // Face ID camera
     useEffect(() => {
-        if (enrollPhase !== "face") return;
+        if (!preferenceChosen || enrollPhase !== "face" || !consent) return;
+        setCameraReady(false);
 
         let cancelled = false;
+        let camera: MediaStream | null = null;
         (async () => {
         try {
             const stream = await navigator.mediaDevices.getUserMedia({
@@ -110,6 +118,7 @@ function EnrollmentFlow({
                     stream.getTracks().forEach(t => t.stop());
                     return;
                 }
+                camera = stream;
                 streamRef.current = stream;
                 if (faceVideoRef.current) {
                     faceVideoRef.current.srcObject = stream;
@@ -123,14 +132,19 @@ function EnrollmentFlow({
             }
         })();
 
-        return () => { cancelled = true; };
-    }, [enrollPhase, camAttempt]);
+        return () => {
+            cancelled = true;
+            camera?.getTracks().forEach(track => track.stop());
+            if (streamRef.current === camera) streamRef.current = null;
+        };
+    }, [enrollPhase, camAttempt, consent, l, preferenceChosen]);
 
     const totalPhrases = PHRASES.length;
 
     const startFaceScan = async () => {
+        if (!consent) return;
         const video = faceVideoRef.current;
-        if (!video) return;
+        if (!video || video.readyState < 2) return;
         setErrorMsg("");
         setFaceScanning(true);
         setFaceScanProgress(0);
@@ -300,22 +314,44 @@ function EnrollmentFlow({
     const completedCount = recordedBlobs.length;
     const closable = !isRequired && !!onClose && step !== "uploading" && !faceScanning;
 
+    if (!preferenceChosen) return <Modal open onClose={() => onClose?.()} size="md" title={l("اختيار طريقة التحقق", "Choose identity verification")}>
+        <ExamPrivacyNotice />
+        <fieldset className="mt-5 space-y-3">
+            <legend className="font-semibold">{l("النوع (لإظهار الاختيارات المناسبة فقط؛ لا يُرسل للسيرفر)", "Gender (only adjusts these choices; not sent to the server)")}</legend>
+            {[["female", "بنت / طالبة", "Female"], ["male", "ولد / طالب", "Male"], ["skip", "أفضل عدم التحديد", "Prefer not to say"]].map(([value, ar, en]) => <label key={value} className="me-4 inline-flex items-center gap-2"><input type="radio" name="enrollment-gender" checked={gender === value} onChange={() => { setGender(value); setCoveredMode(false); }} />{l(ar,en)}</label>)}
+        </fieldset>
+        {gender && gender !== "male" && <label className="mt-4 flex items-start gap-2"><input type="checkbox" checked={coveredMode} onChange={event => setCoveredMode(event.target.checked)} />{l("منتقبة وأحتاج التحقق بالصوت دون كشف الوجه", "I wear a face covering and need voice verification without uncovering")}</label>}
+        {coveredMode && <p className="mt-3 text-sm text-ink-2">{l("لن نطلب بصمة وجه. يلزم اعتماد المحاضر للهوية لكل امتحان. مراقبة ظهور العين ليست بصمة قزحية، وقد تتعذر وتحتاج مراجعة بشرية.", "No face enrollment is required. Your lecturer must approve your identity for each exam. Eye visibility monitoring is not iris recognition and may be unavailable, requiring manual review.")}</p>}
+        <label className="mt-5 flex items-start gap-2 text-sm"><input type="checkbox" checked={consent} onChange={event => setConsent(event.target.checked)} />{l("قرأت إشعار الخصوصية وأوافق على معالجة بيانات التحقق بالطريقة المختارة، ومشاركة طلب التيسير مع محاضر الامتحان.", "I have read the privacy notice and consent to the selected verification method and sharing an accommodation request with my exam lecturer.")}</label>
+        {errorMsg && <p role="alert" className="mt-3 text-warn">{errorMsg}</p>}
+        <Button className="mt-5 w-full" disabled={!gender || !consent || savingPreference} onClick={async () => {
+            setSavingPreference(true); setErrorMsg("");
+            try {
+                await api.put("/accommodations/preference", {mode: coveredMode ? "covered" : "face"});
+                setEnrollPhase(coveredMode ? "voice" : "face"); setPreferenceChosen(true);
+            } catch (error) { setErrorMsg(getApiErrorMessage(error, l("تعذر حفظ طريقة التحقق. حاول مرة أخرى.", "Could not save verification mode. Please retry."))); }
+            finally { setSavingPreference(false); }
+        }}>{l("متابعة", "Continue")}</Button>
+    </Modal>;
+
     const stages = [
         { key: "face", label: l("الوجه", "Face"), done: enrollPhase === "voice" || step === "success" },
         { key: "voice", label: l("الصوت", "Voice"), done: step === "success" },
-    ];
+    ].filter(stage => !coveredMode || stage.key === "voice");
 
     return (
         <Modal
             open
             onClose={() => { if (closable) onClose?.(); }}
             size="md"
-            title={step === "success" ? l("هويتك اتسجلت", "Your identity is registered") : l("تسجيل الوجه والصوت", "Register your face and voice")}
+            title={step === "success" ? l("هويتك اتسجلت", "Your identity is registered") : coveredMode ? l("تسجيل الصوت — وضع النقاب", "Voice enrollment — covered-face mode") : l("تسجيل الوجه والصوت", "Register your face and voice")}
             description={step === "success"
-                ? l("هنقارن وشك وصوتك بيهم تلقائياً في كل امتحان.", "We'll compare your face and voice against these in every exam.")
-                : l("خطوتين بس، وبيتعملوا مرة واحدة.", "Two quick steps, done once.")}
+                ? coveredMode ? l("تم تسجيل الصوت. ما زالت موافقة المحاضر مطلوبة لكل امتحان.", "Voice registered. Lecturer approval is still required for each exam.") : l("هنقارن وشك وصوتك بيهم تلقائياً في كل امتحان.", "We'll compare your face and voice against these in every exam.")
+                : coveredMode ? l("نسجّل الصوت فقط، دون طلب كشف الوجه.", "Register your voice only, without uncovering your face.") : l("خطوتين بس، وبيتعملوا مرة واحدة.", "Two quick steps, done once.")}
             footer={closable && step !== "success" ? <Button variant="ghost" onClick={onClose}>{l("بعدين", "Later")}</Button> : undefined}
         >
+            {step !== "success" && <div className="mb-5"><ExamPrivacyNotice /></div>}
+
             {/* Stage indicator */}
             {step !== "success" && (
                 <ol className="mb-6 flex items-center gap-3 text-sm">
@@ -344,7 +380,7 @@ function EnrollmentFlow({
                         "relative aspect-square w-full max-w-48 overflow-hidden sm:max-w-60 rounded-full bg-sheet-2 ring-4 transition-colors",
                         faceScanning ? "ring-pen" : "ring-rule",
                     )}>
-                        <video ref={faceVideoRef} muted playsInline className="size-full -scale-x-100 object-cover" />
+                        <video ref={faceVideoRef} muted playsInline onLoadedData={() => setCameraReady(true)} className="size-full -scale-x-100 object-cover" />
                         {faceScanning && (
                             <div className="absolute inset-0 flex items-center justify-center bg-black/30">
                                 <ScanFace className="size-12 text-white motion-safe:animate-pulse" aria-hidden />
@@ -407,14 +443,14 @@ function EnrollmentFlow({
                             className="mt-0.5 size-[18px] shrink-0 accent-[var(--pen)]"
                         />
                         <span>
-                            {l("أوافق إن OralIQ يحفظ بصمة وشّي وصوتي ويستخدمها للتأكد من هويتي في الامتحانات بس. البصمة بتتحفظ كأرقام مش كصور أو تسجيلات، ومحدش يقدر يغيّرها غير بإذن المحاضر.",
-                                "I agree that OralIQ stores my face and voice prints and uses them only to confirm my identity in exams. Prints are stored as numbers, not photos or recordings, and can only be changed with lecturer approval.")}
+                            {l("قرأت إشعار الخصوصية وأوافق على معالجة لقطات التحقق وحفظ قوالب بصمة الوجه والصوت للتأكد من هويتي في الامتحانات. أفهم أن القوالب بيانات حساسة، وأن الإجابات الصوتية تُحفظ مؤقتًا للتصحيح، ولا يُسجّل فيديو للامتحان.",
+                                "I have read the privacy notice and agree to verification-frame processing and storage of face and voice templates for exam identity checks. I understand templates are sensitive data, audio answers are retained temporarily for grading, and exam video is not recorded.")}
                         </span>
                     </label>
                 )}
 
                 {enrollPhase === "face" && !faceScanning && !faceModelsLoading && faceModelsReady && step !== "error" && (
-                    <Button size="lg" className="w-full sm:w-auto" onClick={startFaceScan} disabled={!consent}>
+                    <Button size="lg" className="w-full sm:w-auto" onClick={startFaceScan} disabled={!consent || !cameraReady}>
                         <ScanFace className="size-5" aria-hidden />{l("امسح وشي", "Scan my face")}
                     </Button>
                 )}

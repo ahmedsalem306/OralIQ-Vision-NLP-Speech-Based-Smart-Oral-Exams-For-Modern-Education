@@ -18,6 +18,13 @@ export interface Question {
     difficulty: string;
     category: string;
     duration_minutes: number;
+    /** Attempts per student at this question's exam (enforced by the server per sitting). */
+    max_attempts?: number;
+    opens_at?: string | null;
+    closes_at?: string | null;
+    /** manual: hidden until the lecturer publishes; immediate: shown once graded (whole exam). */
+    results_policy?: "manual" | "immediate";
+    results_published_at?: string | null;
     exam_token: string;
     group_token: string | null;
     order_index: number;
@@ -46,9 +53,22 @@ export interface Submission {
     question_text: string | null;
     question_category: string | null;
     lecturer_name?: string | null;
+    /** queued | processing | completed | failed — scores are empty until "completed". */
+    grading_status?: "queued" | "processing" | "completed" | "failed";
+    /** Server face checks behind face_score; null on answers graded before they were recorded. */
+    face_verification?: "verified" | "uncertain" | "mismatch" | "no_face" | "unverified" | "not_enrolled" | "covered_approved" | null;
+    face_checks?: number | null;
+    /** server_sampled: facial_score measured from server face checks; insufficient_data: not measured. */
+    integrity_status?: "server_sampled" | "insufficient_data" | "manual_review" | null;
+    /** What the student's browser reported (JSON) — indicators only, never evidence. */
+    client_alerts?: string | null;
+    /** Whether the grade may be shown to its student; for a student it is null-blanked until then. */
+    result_visible?: boolean | null;
 }
 
 export interface Assignment {
+    opens_at?: string | null;
+    closes_at?: string | null;
     id: number;
     question_id: number;
     assigned_at: string | null;
@@ -61,6 +81,7 @@ export interface Assignment {
 }
 
 export interface StudentRow {
+    identity_mode?: "face" | "covered";
     id: number;
     full_name: string;
     email: string;
@@ -84,11 +105,11 @@ export interface BiometricStatus {
 /** Integrity needs a human look: severe proctoring events or identity not confirmed. */
 export function needsReview(s: Pick<Submission, "facial_score" | "cheat_report">): boolean {
     if (s.facial_score != null && s.facial_score < 70) return true;
-    return !!s.cheat_report && s.cheat_report.includes("NOT VERIFIED");
+    return !!s.cheat_report && (s.cheat_report.includes("NOT VERIFIED") || s.cheat_report.includes("MANUAL REVIEW REQUIRED"));
 }
-
-/** Student-facing exam title: subject name, never the question text (it must stay hidden until the exam starts). */
-export function examTitleOf(a: { question_category?: string | null }, l: (ar: string, en: string) => string): string {
-    const c = (a.question_category || "").trim();
-    return c && c.toLowerCase() !== "general" ? l(`امتحان مادة ${c}`, `${c} exam`) : l("امتحان شفوي", "Oral exam");
-}
+
+/** Student-facing exam title: subject name, never the question text (it must stay hidden until the exam starts). */
+export function examTitleOf(a: { question_category?: string | null }, l: (ar: string, en: string) => string): string {
+    const c = (a.question_category || "").trim();
+    return c && c.toLowerCase() !== "general" ? l(`امتحان مادة ${c}`, `${c} exam`) : l("امتحان شفوي", "Oral exam");
+}

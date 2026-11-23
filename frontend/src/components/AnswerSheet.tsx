@@ -100,7 +100,16 @@ function Breakdown({ s }: { s: Submission }) {
     const rows = [
         { label: l("المحتوى", "Content"), hint: l("مقارنة بالإجابة النموذجية", "Against the model answer"), weight: 80, value: s.nlp_score, bar: "bg-sky-500" },
         { label: l("الطلاقة", "Fluency"), hint: l("التردد والتوقف والسرعة", "Hesitation, pauses, pace"), weight: 10, value: s.speech_score, bar: "bg-violet-500" },
-        { label: l("النزاهة", "Integrity"), hint: l("المراقبة بالكاميرا", "Camera proctoring"), weight: 10, value: s.facial_score, bar: "bg-emerald-500" },
+        {
+            label: l("النزاهة", "Integrity"),
+            // Only server face checks count; the browser's own alerts never score.
+            hint: s.integrity_status === "insufficient_data"
+                ? l("غير محسوبة: فحوص الوجه على السيرفر مش كفاية — راجع يدوياً", "Not counted: too few server face checks — review manually")
+                : s.integrity_status === "server_sampled"
+                    ? l("فحوص الوجه على السيرفر", "Server face checks")
+                    : l("المراقبة بالكاميرا", "Camera proctoring"),
+            weight: 10, value: s.facial_score, bar: "bg-emerald-500",
+        },
     ];
     return (
         <dl className="grid gap-3 sm:grid-cols-3">
@@ -134,6 +143,13 @@ export function AnswerSheet({ s, viewer }: { s: Submission; viewer: "lecturer" |
     const g = viewer === "student" ? studentGradeOf(s.overall_score) : gradeOf(s.overall_score);
     const fluency = parseReport(s.fluency_report);
     const integrity = parseReport(s.cheat_report);
+    const pending = s.grading_status === "queued" || s.grading_status === "processing";
+    let gazeSeconds: Record<string, number> = {};
+    try { gazeSeconds = JSON.parse(s.client_alerts || "{}") || {}; } catch { /* Older reports may have no duration data. */ }
+    const gazeDirections = [["gaze_left", l("يسار", "Left")], ["gaze_right", l("يمين", "Right")],
+        ["gaze_up", l("أعلى", "Up")], ["gaze_down", l("أسفل", "Down")]];
+    const hasGaze = gazeDirections.some(([key]) => Number.isFinite(gazeSeconds[key]) && gazeSeconds[key] > 0);
+
     const start = parseServerDate(s.started_at);
     const end = parseServerDate(s.finished_at || s.submitted_at);
     const duration = start && end && end > start ? formatDuration((end.getTime() - start.getTime()) / 1000) : null;
@@ -177,19 +193,34 @@ export function AnswerSheet({ s, viewer }: { s: Submission; viewer: "lecturer" |
                     <blockquote className={cn("rounded-xl border px-4 py-3.5 text-[1.0625rem] leading-loose text-ink", SURFACE.sky)} dir="auto">
                         {s.transcript}
                     </blockquote>
+                ) : pending ? (
+                    <p role="status" className={cn("rounded-xl border px-4 py-3 text-ink-2", SURFACE.sky)}>{l("الإجابة اتسلّمت. جاري استخراج النص وتصحيحه؛ هيظهر هنا تلقائيًا.", "Answer received. Transcription and grading are in progress; the text will appear here automatically.")}</p>
+                ) : s.grading_status === "failed" ? (
+                    <p role="status" className={cn("rounded-xl border px-4 py-3 text-ink-2", SURFACE.amber)}>{l("تعذّر تجهيز النص. الإجابة تحتاج مراجعة حالة التصحيح.", "Transcription failed. Check the grading status.")}</p>
                 ) : (
                     <p className={cn("rounded-xl border px-4 py-3 text-ink-2", SURFACE.gray)}>{l("لم يُلتقط كلام في التسجيل.", "No speech was picked up in the recording.")}</p>
                 )}
+                {s.transcript && viewer === "lecturer" && <p className="mt-2 text-xs text-ink-3">{l("النص مُفرّغ آليًا وقد يحتوي أخطاء؛ راجعه عند تقييم الإجابة.", "This transcript is automatic and may contain errors; review it when grading.")}</p>}
             </Section>
 
             {/* Proctoring — highlighted for the lecturer */}
             {viewer === "lecturer" && (
                 <Section title={l("المراقبة أثناء الإجابة", "Proctoring")} icon={integrity.bullets.length ? ShieldAlert : ShieldCheck} hue={integrityHue}>
+                    <div className="mb-3 rounded-xl border border-rule bg-sheet px-4 py-4">
+                        <h4 className="flex items-center gap-2 text-sm font-bold text-ink"><Eye className="size-4" aria-hidden />{l("اتجاه النظر المسجّل", "Recorded gaze directions")}</h4>
+                        {hasGaze ? <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                            {gazeDirections.map(([key, label]) => <div key={key} className="rounded-lg bg-sheet-2 px-3 py-2">
+                                <dt className="text-xs text-ink-3">{label}</dt>
+                                <dd className="mt-1 font-semibold tabular text-ink">{Number.isFinite(gazeSeconds[key]) && gazeSeconds[key] > 0 ? `${gazeSeconds[key].toFixed(1)} ${l("ثانية", "sec")}` : "—"}</dd>
+                            </div>)}
+                        </dl> : <p className="mt-2 text-sm text-ink-2">{l("لا توجد مدد نظر مسجلة في هذه المحاولة.", "No gaze durations were recorded for this attempt.")}</p>}
+                        <p className="mt-3 text-xs text-ink-3">{l("المدد إجمالية حسب البيانات المسجلة، ولا تثبت الغش بمفردها.", "These are totals from the recorded data and do not establish cheating.")}</p>
+                    </div>
                     <div className={cn("rounded-xl border p-3.5", SURFACE[integrityHue])}>
                         {integrity.heading.length === 0 && integrity.bullets.length === 0 ? (
                             <p className="flex items-center gap-2 font-semibold text-ink">
                                 <CheckCircle2 className={cn("size-5", ICON_INK.green)} aria-hidden />
-                                {l("لم يُرصد أي سلوك غير عادي.", "Nothing unusual was detected.")}
+                                {pending ? l("تقرير المراقبة لسه بيتجهّز.", "The monitoring report is being prepared.") : hasGaze ? l("فيه مؤشرات نظر مسجلة للمراجعة.", "Gaze indicators are recorded for review.") : l("لا توجد مؤشرات إضافية في التقرير.", "No additional indicators in the report.")}
                             </p>
                         ) : (
                             <>

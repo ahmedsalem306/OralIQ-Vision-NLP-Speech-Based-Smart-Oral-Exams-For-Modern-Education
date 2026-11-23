@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Check, ChevronDown, ClipboardList, Clock, Copy, Plus, Search, Trash2, UserPlus } from "lucide-react";
+import { Check, ChevronDown, ClipboardList, Clock, Copy, Eye, EyeOff, Megaphone, Plus, Search, Trash2, UserPlus } from "lucide-react";
 import api from "../lib/api";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/utils";
@@ -17,6 +17,7 @@ import type { Question, StudentRow } from "../lib/types";
 import { useToast } from "../components/ui/toast";
 import { useFieldErrors } from "../lib/useFieldErrors";
 import { SubscriptionQuotaBar } from "../components/SubscriptionModal";
+import ExamScheduleModal from "../components/ExamScheduleModal";
 
 type Difficulty = "easy" | "medium" | "hard";
 
@@ -26,7 +27,9 @@ interface ExamGroup {
     createdAt: string | null;
 }
 
-const emptyDraft = { text: "", model_answer: "", keywords: "", category: "", difficulty: "medium" as Difficulty, duration_minutes: 2 };
+type ResultsPolicy = "manual" | "immediate";
+
+const emptyDraft = { text: "", model_answer: "", keywords: "", category: "", difficulty: "medium" as Difficulty, duration_minutes: 1, max_attempts: 1, results_policy: "manual" as ResultsPolicy };
 
 export default function Dashboard() {
     const { l, lang } = useI18n();
@@ -39,6 +42,7 @@ export default function Dashboard() {
     const { errors: fieldErrors, validate, clear: clearField, reset: resetFields } = useFieldErrors();
     const editorFields = useRef<HTMLDivElement>(null);
     const [copied, setCopied] = useState<string | null>(null);
+    const [scheduleFor, setScheduleFor] = useState<ExamGroup | null>(null);
 
     // Editor
     const [editorOpen, setEditorOpen] = useState(false);
@@ -47,6 +51,10 @@ export default function Dashboard() {
     const [addedNow, setAddedNow] = useState<Question[]>([]);
     const [saving, setSaving] = useState(false);
     const [editorError, setEditorError] = useState("");
+
+    // Publish results (exams whose grades wait for the lecturer)
+    const [toPublish, setToPublish] = useState<ExamGroup | null>(null);
+    const [publishing, setPublishing] = useState(false);
 
     // Delete
     const [toDelete, setToDelete] = useState<Question | null>(null);
@@ -134,7 +142,7 @@ export default function Dashboard() {
             setQuestions((p) => [...p, data]);
             setAddedNow((p) => [...p, data]);
             if (!groupToken) setGroupToken(data.group_token);
-            setDraft((d) => ({ ...emptyDraft, category: d.category, difficulty: d.difficulty, duration_minutes: d.duration_minutes }));
+            setDraft((d) => ({ ...emptyDraft, category: d.category, difficulty: d.difficulty, duration_minutes: d.duration_minutes, max_attempts: d.max_attempts, results_policy: d.results_policy }));
             if (!addAnother) {
                 setEditorOpen(false);
                 toast(l("اتحفظ السؤال", "Question saved"));
@@ -143,6 +151,24 @@ export default function Dashboard() {
             setEditorError(getApiErrorMessage(err, l("تعذّر حفظ السؤال.", "Couldn't save the question.")));
         } finally {
             setSaving(false);
+        }
+    };
+
+    // ── Publish results ───────────────────────────────────────────────────────
+    // The server decides: only this exam's lecturer can publish, and publishing twice changes nothing.
+    const confirmPublish = async () => {
+        if (!toPublish) return;
+        setPublishing(true);
+        try {
+            const { data } = await api.post(`/exams/publish-results/${toPublish.token}`);
+            const ids = new Set(toPublish.questions.map((q) => q.id));
+            setQuestions((p) => p.map((q) => (ids.has(q.id) ? { ...q, results_published_at: data.published_at } : q)));
+            setToPublish(null);
+            toast(l("اتنشرت النتائج — كل طالب يقدر يشوف درجاته دلوقتي.", "Results published — each student can now see their grades."));
+        } catch (err) {
+            toast(getApiErrorMessage(err, l("تعذّر نشر النتائج.", "Couldn't publish the results.")), "error");
+        } finally {
+            setPublishing(false);
         }
     };
 
@@ -262,12 +288,31 @@ export default function Dashboard() {
                                             <Badge tone="pen">{countOf(lang, g.questions.length, NOUNS.question)}</Badge>
                                             <Badge tone="neutral" icon={<Clock aria-hidden />}>{countOf(lang, total, NOUNS.minute)}</Badge>
                                             <span className="px-1 font-bold text-ink-2">{formatDate(g.createdAt, lang)}</span>
+                                            {g.questions[0]?.results_policy === "immediate" ? (
+                                                <Badge tone="neutral" icon={<Eye aria-hidden />}>{l("الدرجات بتظهر بعد التصحيح", "Grades shown once graded")}</Badge>
+                                            ) : g.questions[0]?.results_published_at ? (
+                                                <Badge tone="pass" icon={<Check aria-hidden />}>{l("النتائج منشورة", "Results published")}</Badge>
+                                            ) : (
+                                                <Badge tone="warn" icon={<EyeOff aria-hidden />}>{l("النتائج لسه مخفية عن الطلاب", "Results hidden from students")}</Badge>
+                                            )}
                                         </div>
+                                        {(g.questions[0]?.opens_at || g.questions[0]?.closes_at) && (
+                                            <p className="mt-3 text-sm font-bold text-ink-2">
+                                                {l("يفتح:", "Opens:")} {g.questions[0].opens_at ? new Date(parseServerDate(g.questions[0].opens_at)!).toLocaleString(lang) : l("متاح الآن", "Available now")}
+                                                {" · "}{l("يقفل:", "Closes:")} {g.questions[0].closes_at ? new Date(parseServerDate(g.questions[0].closes_at)!).toLocaleString(lang) : l("بدون موعد", "No closing time")}
+                                            </p>
+                                        )}
                                     </div>
                                     <div className="flex flex-wrap items-center gap-2.5">
-                                        <Button variant="secondary" size="md" onClick={() => copyLink(g.token)} aria-live="polite">
+                                        {g.questions[0]?.results_policy !== "immediate" && !g.questions[0]?.results_published_at && (
+                                            <Button variant="secondary" size="md" onClick={() => setToPublish(g)}>
+                                                <Megaphone className="size-4" aria-hidden />
+                                                {l("نشر النتائج", "Publish results")}
+                                            </Button>
+                                        )}
+                                        <Button variant="secondary" size="md" onClick={() => setScheduleFor(g)} aria-live="polite">
                                             {copied === g.token ? <Check className="size-4 text-pass" aria-hidden /> : <Copy className="size-4" aria-hidden />}
-                                            {copied === g.token ? l("اتنسخ الرابط", "Copied") : l("نسخ الرابط", "Copy link")}
+                                            {copied === g.token ? l("اتنسخ الرابط", "Copied") : l("صلاحية ونسخ الرابط", "Schedule and copy link")}
                                         </Button>
                                         <Button variant="secondary" size="md" onClick={() => openAssign(g)}>
                                             <UserPlus className="size-4" aria-hidden />
@@ -390,12 +435,60 @@ export default function Dashboard() {
                             <Segmented label={l("الصعوبة", "Difficulty")} value={draft.difficulty} onChange={(v) => setDraft({ ...draft, difficulty: v })} options={difficulties} />
                         </div>
                         <Field label={l("الوقت (دقائق)", "Time (min)")} htmlFor="q-duration">
-                            <Input id="q-duration" type="number" min={1} max={10} value={draft.duration_minutes} className="tabular"
-                                onChange={(e) => setDraft({ ...draft, duration_minutes: Math.min(10, Math.max(1, parseInt(e.target.value) || 1)) })} />
+                            <Input id="q-duration" type="number" min={1} max={2} value={draft.duration_minutes} className="tabular"
+                                onChange={(e) => setDraft({ ...draft, duration_minutes: Math.min(2, Math.max(1, parseInt(e.target.value) || 1)) })} />
                         </Field>
                     </div>
+                    {/* When students see grades: also the whole exam's, chosen with its first question. */}
+                    {!groupToken && (
+                        <fieldset>
+                            <legend className="mb-2 text-[0.95rem] font-extrabold text-ink">{l("ظهور الدرجات للطلاب", "When students see grades")}</legend>
+                            <div className="grid gap-2 sm:grid-cols-2" role="radiogroup">
+                                {([
+                                    ["immediate", l("إظهار الدرجات فور انتهاء التصحيح", "Show grades as soon as grading finishes")],
+                                    ["manual", l("إخفاء الدرجات حتى أقوم بنشر النتائج", "Hide grades until I publish the results")],
+                                ] as [ResultsPolicy, string][]).map(([value, label]) => (
+                                    <label key={value} className={cn(
+                                        "flex cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-3 text-sm font-bold transition-colors",
+                                        draft.results_policy === value ? "border-pen bg-pen-wash text-ink" : "border-rule bg-sheet text-ink-2 hover:border-ink-3",
+                                    )}>
+                                        <input type="radio" name="results-policy" value={value} checked={draft.results_policy === value}
+                                            onChange={() => setDraft({ ...draft, results_policy: value })} className="accent-[currentColor]" />
+                                        {label}
+                                    </label>
+                                ))}
+                            </div>
+                        </fieldset>
+                    )}
+                    {/* Attempts belong to the whole exam: set with its first question, inherited by the rest. */}
+                    {!groupToken && (
+                        <Field label={l("عدد المحاولات لكل طالب", "Attempts per student")} htmlFor="q-attempts"
+                            hint={l("كل محاولة جلسة امتحان كاملة بوقتها. الافتراضي محاولة واحدة.", "Each attempt is a full timed sitting. Default: one.")}>
+                            <Input id="q-attempts" type="number" min={1} max={10} value={draft.max_attempts} className="tabular max-w-[8rem]"
+                                aria-describedby="q-attempts-hint"
+                                onChange={(e) => setDraft({ ...draft, max_attempts: Math.min(10, Math.max(1, parseInt(e.target.value) || 1)) })} />
+                        </Field>
+                    )}
                 </div>
             </Modal>
+
+            {/* ── Publish results confirm ── */}
+            <Modal
+                open={!!toPublish}
+                onClose={() => !publishing && setToPublish(null)}
+                size="sm"
+                title={l("نشر نتائج الامتحان؟", "Publish this exam's results?")}
+                description={l(
+                    "كل طالب هيقدر يشوف درجته وتفاصيل تصحيحه هو بس. الإجابات اللي لسه بتتصحح هتظهر أول ما تخلص. النشر مش بيترجع فيه من هنا.",
+                    "Each student will see only their own grade and its details. Answers still being graded appear as soon as they finish. Publishing can't be undone from here.",
+                )}
+                footer={
+                    <>
+                        <Button variant="secondary" onClick={() => setToPublish(null)} disabled={publishing}>{l("إلغاء", "Cancel")}</Button>
+                        <Button onClick={confirmPublish} loading={publishing}>{l("نشر النتائج", "Publish results")}</Button>
+                    </>
+                }
+            />
 
             {/* ── Delete confirm ── */}
             <Modal
@@ -431,7 +524,7 @@ export default function Dashboard() {
                         <ul className="divide-y divide-rule">
                             {filteredStudents.map((s) => {
                                 const done = assigned.has(s.id);
-                                const bioReady = s.has_voiceprint && s.has_faceprint;
+                                const bioReady = s.has_voiceprint && (s.has_faceprint || s.identity_mode === "covered");
                                 return (
                                     <li key={s.id} className="flex flex-wrap items-center gap-3 px-4 py-3.5">
                                         <Avatar name={s.full_name} size="sm" />
@@ -450,6 +543,13 @@ export default function Dashboard() {
                     )}
                 </div>
             </Modal>
+            {scheduleFor && <ExamScheduleModal key={scheduleFor.token} token={scheduleFor.token}
+                question={scheduleFor.questions[0]} onClose={() => setScheduleFor(null)}
+                onSaved={async (window) => {
+                    const token = scheduleFor.token;
+                    setQuestions((items) => items.map((q) => (q.group_token || q.exam_token) === token ? { ...q, ...window } : q));
+                    await copyLink(token);
+                }} />}
         </>
     );
 }

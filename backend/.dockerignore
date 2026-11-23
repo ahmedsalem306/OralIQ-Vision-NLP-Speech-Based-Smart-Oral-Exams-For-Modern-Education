@@ -1,0 +1,17 @@
+venv
+__pycache__
+.pytest_cache
+*.pyc
+.env*
+local.env
+data
+*.db
+*.sqlite*
+*.dump
+*.pt
+*.onnx
+uploads
+recordings
+app/tests
+requirements-dev.txt
+requirements-test.txt

@@ -5,7 +5,7 @@ const api = axios.create({
         import.meta.env.VITE_API_URL ??
         (import.meta.env.DEV
             ? "http://127.0.0.1:8000/api/v1"
-            : "https://ahmed2552-oraliq-api.hf.space/api/v1"),
+            : "/api/v1"),
     // A sleeping server can take ~60s to answer its first request. Long uploads
     // (exam submit, transcription) pass their own, longer timeout.
     timeout: 90_000,
@@ -18,6 +18,18 @@ const SLOW_MS = 6_000;
 let slowCount = 0;
 const listeners = new Set<(slow: boolean) => void>();
 const emit = () => listeners.forEach((fn) => fn(slowCount > 0));
+let maintenance = false;
+const maintenanceListeners = new Set<(active: boolean) => void>();
+function setMaintenance(active: boolean) {
+    if (active === maintenance) return;
+    maintenance = active;
+    maintenanceListeners.forEach((fn) => fn(active));
+}
+export function onServiceMaintenance(fn: (active: boolean) => void) {
+    maintenanceListeners.add(fn);
+    fn(maintenance);
+    return () => { maintenanceListeners.delete(fn); };
+}
 
 export function onServerSlow(fn: (slow: boolean) => void) {
     listeners.add(fn);
@@ -70,12 +82,14 @@ function handleExpiredSession() {
 api.interceptors.response.use(
     (response) => {
         settle(response.config as TimedConfig);
+        setMaintenance(false);
         return response;
     },
     (error) => {
         settle(error?.config as TimedConfig);
         const status = error?.response?.status;
         const detail = error?.response?.data?.detail;
+        if (status === 503 && detail?.code === "SERVICE_MAINTENANCE") setMaintenance(true);
         const isLogin = String(error?.config?.url || "").includes("/login/");
         if (!isLogin && (status === 401 || (status === 403 && detail === "Could not validate credentials"))) {
             handleExpiredSession();

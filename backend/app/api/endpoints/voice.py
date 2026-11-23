@@ -1,5 +1,4 @@
 from typing import Any, List, Optional
-import anyio
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 import tempfile, os, json, traceback
@@ -7,12 +6,11 @@ import numpy as np
 
 from app.api import deps
 from app.core.uploads import MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, read_upload_capped
+from app.core.biometric_capacity import run_biometric
 from app.models.user import User
-from app.models.exam_assignment import ExamAssignment
-from app.models.exam_submission import ExamSubmission
-from app.models.question import Question
+from app.services import service_pause
 from app.services.voice_ai import voice_service
-from app.services.face_biometrics import EMBEDDING_DIM as FACE_DIM
+from app.services.face_biometrics import has_current_template, EMBEDDING_DIM as FACE_DIM
 
 router = APIRouter()
 
@@ -31,13 +29,7 @@ def _has_voiceprint(user: User) -> bool:
 
 
 def _has_faceprint(user: User) -> bool:
-    if not user.face_embedding or len(user.face_embedding) < 10:
-        return False
-    try:
-        emb = json.loads(user.face_embedding)
-        return isinstance(emb, list) and len(emb) == FACE_DIM
-    except Exception:
-        return False
+    return has_current_template(user.face_embedding)
 
 
 def _can_enroll(user: User) -> bool:
@@ -59,31 +51,28 @@ def _can_enroll_face(user: User) -> bool:
 
 
 def _lecturer_linked_to_student(db: Session, lecturer: User, student_id: int) -> bool:
-    """A lecturer may only manage students who took / were assigned one of their own questions."""
-    if lecturer.role == "admin":
-        return True
-    own_q = db.query(Question.id).filter(Question.creator_id == lecturer.id)
-    if db.query(ExamSubmission.id).filter(
-        ExamSubmission.student_id == student_id, ExamSubmission.question_id.in_(own_q)
-    ).first():
-        return True
-    return db.query(ExamAssignment.id).filter(
-        ExamAssignment.student_id == student_id, ExamAssignment.question_id.in_(own_q)
-    ).first() is not None
+    """A lecturer may only manage students who took one of their own exams (an assignment alone
+    doesn't count: see app/services/student_access.py). Admins: any student."""
+    from app.services import student_access
+    return student_access.can_access_student(db, lecturer, student_id)
 
 
 @router.get("/status")
 def get_voice_status(
+    db: Session = Depends(deps.get_db),
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     """Returns whether the current logged-in user has enrolled a voice print."""
     has_voice = _has_voiceprint(current_user)
     has_face = _has_faceprint(current_user)
     status = voice_service.get_status()
+    from app.services.accommodations import covered_face
+    covered = covered_face(db, current_user.id)
     return {
         "has_voiceprint": has_voice,
         "has_faceprint": has_face,
-        "biometrics_complete": has_voice and has_face,
+        "biometrics_complete": has_voice and (has_face or covered),
+        "identity_mode": "covered" if covered else "face",
         "user_id": current_user.id,
         "full_name": current_user.full_name,
         "engine": status["engine"],
@@ -121,7 +110,7 @@ async def enroll_voice_print(
         tmp_path = tmp.name
 
     try:
-        embedding = await anyio.to_thread.run_sync(voice_service.extract_embedding, tmp_path)
+        embedding = await run_biometric(voice_service.extract_embedding, tmp_path)
         if not embedding or len(embedding) == 0:
             raise HTTPException(status_code=422, detail="Could not extract voice features from audio")
 
@@ -183,9 +172,11 @@ async def enroll_voice_print_multi(
                 tmp_paths.append(tmp.name)
 
             try:
-                emb = await anyio.to_thread.run_sync(voice_service.extract_embedding, tmp_paths[-1])
+                emb = await run_biometric(voice_service.extract_embedding, tmp_paths[-1])
                 if emb and len(emb) > 0:
                     embeddings.append(emb)
+            except HTTPException:
+                raise
             except Exception as e:
                 print(f"[Voice Enroll] Sample {i+1} extraction error: {e}")
 
@@ -269,7 +260,7 @@ async def verify_voice_print(
 
     try:
         stored_emb = json.loads(current_user.voice_embedding)
-        result = await anyio.to_thread.run_sync(voice_service.verify_voice, tmp_path, stored_emb)
+        result = await run_biometric(voice_service.verify_voice, tmp_path, stored_emb)
         return {
             "ok": True,
             "is_match": bool(result.get("is_match")),
@@ -301,6 +292,7 @@ def allow_voice_reenroll(
 ) -> Any:
     if current_user.role not in ("lecturer", "hr", "admin"):
         raise HTTPException(status_code=403, detail="Lecturers only")
+    service_pause.ensure_lecturer_active(db, current_user)
 
     student = db.query(User).filter(User.id == student_id, User.role == "student").first()
     if not student or not _lecturer_linked_to_student(db, current_user, student_id):
@@ -326,6 +318,7 @@ def revoke_voice_reenroll(
 ) -> Any:
     if current_user.role not in ("lecturer", "hr", "admin"):
         raise HTTPException(status_code=403, detail="Lecturers only")
+    service_pause.ensure_lecturer_active(db, current_user)
 
     student = db.query(User).filter(User.id == student_id, User.role == "student").first()
     if not student or not _lecturer_linked_to_student(db, current_user, student_id):

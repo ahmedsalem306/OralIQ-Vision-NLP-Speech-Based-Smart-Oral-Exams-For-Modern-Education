@@ -1,0 +1,94 @@
+{
+  "welcome": {
+    "src": "./clips/welcome.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.84,
+    "out": 7.34
+  },
+  "waiting": {
+    "src": "./clips/waiting.mp4",
+    "duration": 7.916666666666667,
+    "silent": true
+  },
+  "question_ready": {
+    "src": "./clips/question_ready.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.16,
+    "out": 5.24
+  },
+  "listening": {
+    "src": "./clips/listening.mp4",
+    "duration": 7.916666666666667,
+    "silent": true
+  },
+  "attention_warning": {
+    "src": "./clips/attention_warning.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 1.24,
+    "out": 6.78
+  },
+  "awaiting_acknowledgment": {
+    "src": "./clips/awaiting_acknowledgment.mp4",
+    "duration": 7.916666666666667,
+    "silent": true
+  },
+  "resume_answer": {
+    "src": "./clips/resume_answer.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0,
+    "out": 6.7
+  },
+  "next_question": {
+    "src": "./clips/next_question.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 1.04,
+    "out": 5.96
+  },
+  "exam_finished": {
+    "src": "./clips/exam_finished.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.08,
+    "out": 7.16
+  },
+  "attention_warning_repeat": {
+    "src": "./clips/attention_warning_repeat.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0,
+    "out": 7.54
+  },
+  "reply_denial": {
+    "src": "./clips/reply_denial.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.08,
+    "out": 5.74
+  },
+  "reply_promise": {
+    "src": "./clips/reply_promise.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.02,
+    "out": 6.08
+  },
+  "reply_camera": {
+    "src": "./clips/reply_camera.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.84,
+    "out": 6.9
+  },
+  "resume_answer_alt": {
+    "src": "./clips/resume_answer_alt.mp4",
+    "duration": 7.916666666666667,
+    "silent": false,
+    "in": 0.2,
+    "out": 3.98
+  }
+}

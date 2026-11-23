@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, CalendarClock, Check, CreditCard, Crown, Layers, PlusCircle, Sparkles, Users, Wallet, X, Zap } from "lucide-react";
 import api from "../lib/api";
+import { loadSandboxMode, sandboxHelp } from "../lib/paymentMode";
 import { useI18n } from "../i18n";
 
 /**
@@ -19,6 +20,7 @@ export interface PlanInfo {
     purchasable?: boolean;
     exams_reset?: "lifetime" | "monthly";
     max_exams: number;
+    max_student_attempts: number;
     max_questions_per_exam: number;
     max_students?: number;
     max_students_per_exam: number;
@@ -45,6 +47,9 @@ export interface BillingStatusResponse {
         exams_used: number;
         exams_limit: number;
         exams_remaining: number;
+        student_attempts_used: number;
+        student_attempts_limit: number;
+        student_attempts_remaining: number;
         exams_quota_type?: "lifetime" | "monthly";
         bonus_exams?: number;
         cycle_resets_at?: string | null;
@@ -91,9 +96,34 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
     const [period, setPeriod] = useState<Period>("monthly");
     const [currency, setCurrency] = useState<Currency>("EGP");
     const [paymentMethod, setPaymentMethod] = useState<"card" | "wallet">("card");
-    const [walletPhone, setWalletPhone] = useState("");
     const [busy, setBusy] = useState(false);
     const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+    // Test-checkout help only when the backend says payments here are test payments. Starts hidden,
+    // is hidden again while each opening re-asks (so a switch to live takes effect), and stays
+    // hidden if the question fails.
+    const [sandboxMode, setSandboxMode] = useState(false);
+    const [paymentAvailability, setPaymentAvailability] = useState<"loading" | "available" | "paused" | "error">("loading");
+
+    useEffect(() => {
+        if (!modalOpen) return;
+        let cancelled = false;
+        const controller = new AbortController();
+        setSandboxMode(false);
+        setPaymentAvailability("loading");
+        loadSandboxMode((path) => api.get(path)).then((mode) => {
+            if (!cancelled) setSandboxMode(mode);
+        });
+        fetch("/service-status.json", { cache: "no-store", signal: controller.signal })
+            .then((response) => response.ok ? response.json() : null)
+            .then((status: unknown) => {
+                if (cancelled) return;
+                const available = status && typeof status === "object"
+                    ? (status as { payments_available?: unknown }).payments_available : undefined;
+                setPaymentAvailability(available === true ? "available" : available === false ? "paused" : "error");
+            })
+            .catch(() => { if (!cancelled) setPaymentAvailability("error"); });
+        return () => { cancelled = true; controller.abort(); };
+    }, [modalOpen]);
 
     const fetchStatus = async () => {
         try {
@@ -116,17 +146,20 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
     const { plan, usage, all_plans } = data;
     const isLifetime = (usage.exams_quota_type || plan.exams_reset) === "lifetime";
     const isUnlimitedExams = usage.exams_limit >= 9999;
-    const pct = isUnlimitedExams ? 8 : Math.min(100, Math.round((usage.exams_used / Math.max(1, usage.exams_limit)) * 100));
+    const pct = Math.min(100, Math.round((usage.student_attempts_used / Math.max(1, usage.student_attempts_limit)) * 100));
     const bonus = usage.bonus_exams ?? 0;
-    const isExhausted = !isUnlimitedExams && usage.exams_remaining === 0 && bonus === 0;
-    const isNearLimit = !isUnlimitedExams && usage.exams_remaining <= 1;
+    const attemptsExhausted = usage.student_attempts_remaining === 0;
+    const isExhausted = attemptsExhausted || (!isUnlimitedExams && usage.exams_remaining === 0 && bonus === 0);
+    const isNearLimit = usage.student_attempts_remaining <= Math.ceil(usage.student_attempts_limit / 10);
     const studentsLimit = usage.students_limit ?? 0;
     const studentsUsed = usage.students_used ?? 0;
     const studentsFull = studentsLimit > 0 && studentsUsed >= studentsLimit;
     const resetsAt = fmtDate(usage.cycle_resets_at, lang);
     const expiresAt = fmtDate(data.plan_expires_at, lang);
-    const canBuyAddon = !data.is_team_member && (plan.id === "pro" || plan.id === "campus");
+    const canBuyAddon = !data.is_team_member && plan.addon_price_egp != null;
     const addonPrice = currency === "EGP" ? plan.addon_price_egp : plan.addon_price_usd;
+    // null unless the backend confirmed test payments: no test cards, numbers or "no real money" text.
+    const help = sandboxHelp(sandboxMode, paymentMethod);
 
     const selected = all_plans.find((p) => p.id === selectedPlan) || plan;
     const selectedPrice = selected.period_prices?.[period]?.[currency] ?? null;
@@ -135,12 +168,13 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
         v == null ? "—" : currency === "EGP" ? `${v.toLocaleString(lang === "ar" ? "ar-EG" : "en-US")} ${l("ج.م", "EGP")}` : `$${v}`;
 
     const startCheckout = async (body: Record<string, unknown>) => {
+        if (paymentAvailability !== "available") return;
         setBusy(true);
         setToast(null);
         try {
             const res = await api.post<BillingStatusResponse & { message: string; checkout_url?: string | null }>(
                 "/billing/checkout",
-                { currency, payment_method: paymentMethod, wallet_phone: paymentMethod === "wallet" ? walletPhone : undefined, ...body },
+                { currency, payment_method: paymentMethod, ...body },
             );
             if (res.data.checkout_url) {
                 window.location.href = res.data.checkout_url;
@@ -162,10 +196,6 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
     const handleUpgrade = () => {
         if (selected.id === "enterprise") {
             window.location.href = "/#contact";
-            return;
-        }
-        if (paymentMethod === "wallet" && currency === "EGP" && walletPhone.trim().length < 10) {
-            setToast({ ok: false, text: l("اكتب رقم المحفظة الأول", "Enter your wallet phone number") });
             return;
         }
         startCheckout({ kind: "plan", plan_id: selected.id, period });
@@ -211,6 +241,14 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                         </div>
 
                         <div className="mt-4 max-w-xl">
+                            <p className="mb-2 text-sm font-bold text-ink" role="status">
+                                {l(`مشاركات الطلاب: ${usage.student_attempts_used} / ${usage.student_attempts_limit} · المتبقي ${usage.student_attempts_remaining}`,
+                                   `Student participations: ${usage.student_attempts_used} / ${usage.student_attempts_limit} · ${usage.student_attempts_remaining} left`)}
+                            </p>
+                            <p className="mb-3 text-xs text-ink-2">
+                                {l("تُحجز المحاولة عند بدء الامتحان حتى لو لم يكتمل. الرجوع لنفس المحاولة لا يخصم مجددًا؛ إعادة الامتحان تستهلك محاولة جديدة. الامتحان كله دقيقتان: سؤال واحد بدقيقتين أو سؤالان بدقيقة لكل سؤال. حد الإطلاق 10 طلاب نشطين للمنصة كلها.",
+                                   "Reserved when an exam starts, even if abandoned. Resuming is free; retakes use another attempt. One 2-minute question or two 1-minute questions; 2 minutes total. Launch admission is 10 active students across the platform.")}
+                            </p>
                             <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
                                 <span className="text-ink-2">
                                     {isLifetime ? l("الامتحانات التجريبية:", "Trial exams:") : l("امتحانات الشهر:", "Exams this month:")}{" "}
@@ -225,10 +263,10 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                 </span>
                                 <span className={isExhausted ? "text-bad" : isNearLimit ? "text-warn" : "text-pen"}>
                                     {isExhausted
-                                        ? l("خلص رصيد الامتحانات", "Exam quota used up")
+                                        ? (attemptsExhausted ? l("رصيد مشاركات الطلاب انتهى", "Student participation allowance used up") : l("رصيد روابط الامتحانات انتهى", "Exam link allowance used up"))
                                         : l(
-                                              `متبقي ${usage.exams_remaining} · حتى ${usage.max_questions_per_exam} أسئلة · ${usage.max_duration_minutes} د/إجابة`,
-                                              `${usage.exams_remaining} left · up to ${usage.max_questions_per_exam} questions · ${usage.max_duration_minutes}m/answer`,
+                                              `متبقي ${usage.exams_remaining} روابط · دقيقتان للامتحان كله`,
+                                              `${usage.exams_remaining} exam links left · 2 minutes total per exam`,
                                           )}
                                 </span>
                             </div>
@@ -369,7 +407,7 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                                 {isFree
                                                     ? l("مجاناً", "Free")
                                                     : isEnterprise
-                                                      ? l(`${p.price_per_student_term_egp ?? 30} ج.م / طالب / ترم`, `${p.price_per_student_term_egp ?? 30} EGP / student / term`)
+                                                      ? l("عرض سعر حسب الاستخدام والسعة", "Quote based on usage and capacity")
                                                       : money(price)}
                                             </p>
                                             <div className="mt-3 space-y-1.5 border-t border-current/15 pt-3 text-xs font-bold">
@@ -387,16 +425,16 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                                     <Users className="size-3.5 text-[#E3A458]" aria-hidden />
                                                     <span>
                                                         {isEnterprise
-                                                            ? l("طلاب حسب الاتفاق", "Custom students")
-                                                            : l(`${p.max_students} طالب في نفس الوقت`, `${p.max_students} students at once`)}
+                                                            ? l("رصيد محاولات حسب الاتفاق", "Contracted attempt allowance")
+                                                            : l(`${p.max_student_attempts} مشاركة طالب ${p.exams_reset === "lifetime" ? "للتجربة" : "كل 30 يومًا"}`, `${p.max_student_attempts} student participations ${p.exams_reset === "lifetime" ? "once" : "every 30 days"}`)}
                                                     </span>
                                                 </div>
                                                 <div className="flex items-center gap-1.5">
                                                     <Check className="size-3.5 text-[#E3A458]" aria-hidden />
                                                     <span>
                                                         {l(
-                                                            `${p.max_questions_per_exam} أسئلة · ${p.max_duration_minutes} د/إجابة`,
-                                                            `${p.max_questions_per_exam} questions · ${p.max_duration_minutes}m/answer`,
+                                                            `حتى ${p.max_questions_per_exam} أسئلة · دقيقتان للامتحان كله`,
+                                                            `Up to ${p.max_questions_per_exam} questions · 2 min total`,
                                                         )}
                                                     </span>
                                                 </div>
@@ -420,7 +458,7 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                         {selected.id !== "enterprise" && (
                             <div className="mt-6 rounded-[20px] border border-rule bg-sheet p-4 sm:p-5">
                                 <p className="text-xs font-extrabold text-ink-2">
-                                    {currency === "EGP" ? l("وسيلة الدفع (Paymob):", "Payment method (Paymob):") : l("الدفع بالدولار (Stripe):", "USD payment (Stripe):")}
+                                    {currency === "EGP" ? l("وسيلة الدفع (Kashier):", "Payment method (Kashier):") : l("الدفع بالدولار (Kashier):", "USD payment (Kashier):")}
                                 </p>
                                 <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                                     <button
@@ -429,7 +467,7 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                         className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-bold transition-all ${paymentMethod === "card" ? "border-[#6F4E37] bg-[#6F4E37]/12 text-ink" : "border-rule bg-sheet-2 text-ink-2 hover:text-ink"}`}
                                     >
                                         <CreditCard className="size-4 shrink-0 text-[#6F4E37]" aria-hidden />
-                                        {currency === "EGP" ? l("بطاقة بنكية / ميزة", "Card / Meeza") : l("بطاقة دولية / Apple Pay / Google Pay", "Card / Apple Pay / Google Pay")}
+                                        {currency === "EGP" ? l("بطاقة بنكية / ميزة", "Card / Meeza") : l("بطاقة بنكية دولية", "International card")}
                                     </button>
                                     {currency === "EGP" && (
                                         <button
@@ -443,46 +481,29 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                     )}
                                 </div>
                                 {paymentMethod === "wallet" && currency === "EGP" && (
-                                    <div className="mt-3">
-                                        <div className="flex items-center justify-between max-w-xs mb-1">
-                                            <label className="block text-xs font-bold text-ink-2">
-                                                {l("رقم المحفظة:", "Wallet phone number:")}
-                                            </label>
-                                            <button
-                                                type="button"
-                                                onClick={() => setWalletPhone("01010101010")}
-                                                className="text-[11px] font-extrabold text-[#6F4E37] hover:underline"
-                                            >
-                                                {l("استخدم رقم التيست (01010101010)", "Use test number (01010101010)")}
-                                            </button>
-                                        </div>
-                                        <input
-                                            type="tel"
-                                            dir="ltr"
-                                            value={walletPhone}
-                                            onChange={(e) => setWalletPhone(e.target.value)}
-                                            placeholder="01010101010"
-                                            className="h-11 w-full max-w-xs rounded-xl border border-rule bg-paper px-3.5 text-sm font-bold text-ink outline-none focus:border-[#6F4E37]"
-                                        />
-                                    </div>
+                                    <p className="mt-3 text-xs font-semibold text-ink-2">
+                                        {l("رقم المحفظة هتكتبه في صفحة الدفع الآمنة الخاصة بـ Kashier.", "You'll enter your wallet number on Kashier's secure payment page.")}
+                                    </p>
                                 )}
 
-                                <div className="mt-4 rounded-xl border border-rule/80 bg-sheet-2/60 p-3.5 text-xs text-ink-2">
-                                    <p className="font-extrabold text-ink flex items-center gap-1.5 mb-1.5">
-                                        <span className="inline-block size-2 rounded-full bg-[#E3A458]" />
-                                        {l("تعليمات التيست والاختبار (لن يتم خصم أي أموال حقيقية):", "Test / Sandbox Mode (No real money charged):")}
-                                    </p>
-                                    {paymentMethod === "card" ? (
-                                        <div className="space-y-1 font-mono text-[11px] text-ink leading-relaxed" dir="ltr">
-                                            <p><span className="font-sans font-bold text-ink-2">Card:</span> 8600000000000001 <span className="font-sans text-ink-3">(or 4111111111111111)</span></p>
-                                            <p><span className="font-sans font-bold text-ink-2">Expiry:</span> 12/28 <span className="font-sans font-bold text-ink-2 ms-3">CVV:</span> 123 <span className="font-sans font-bold text-ink-2 ms-3">OTP:</span> 123456</p>
-                                        </div>
-                                    ) : (
-                                        <div className="space-y-1 text-[11px] text-ink leading-relaxed">
-                                            <p>{l("اكتب أي رقم محمول (مثال: 01010101010) وفي صفحة الدفع اكتب كود OTP: 1234 والـ PIN: 1234", "Enter any mobile (e.g. 01010101010) and on payment page enter OTP: 1234 & PIN: 1234")}</p>
-                                        </div>
-                                    )}
-                                </div>
+                                {help && (
+                                    <div className="mt-4 rounded-xl border border-rule/80 bg-sheet-2/60 p-3.5 text-xs text-ink-2">
+                                        <p className="font-extrabold text-ink flex items-center gap-1.5 mb-1.5">
+                                            <span className="inline-block size-2 rounded-full bg-[#E3A458]" />
+                                            {l(help.heading.ar, help.heading.en)}
+                                        </p>
+                                        {help.cardLines.length > 0 && (
+                                            <div className="space-y-1 font-mono text-[11px] text-ink leading-relaxed" dir="ltr">
+                                                {help.cardLines.map((line) => <p key={line}>{line}</p>)}
+                                            </div>
+                                        )}
+                                        {help.walletNote && (
+                                            <div className="space-y-1 text-[11px] text-ink leading-relaxed">
+                                                <p>{l(help.walletNote.ar, help.walletNote.en)}</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
                                 <p className="mt-4 text-sm text-ink-2">
                                     <a href="/refund-policy" target="_blank" rel="noopener noreferrer" className="font-bold text-pen underline underline-offset-4">
                                         {l("راجع سياسة الاسترجاع والإلغاء قبل الدفع", "Read the refund and cancellation policy before paying")}
@@ -498,7 +519,7 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                         </span>
                                         <button
                                             type="button"
-                                            disabled={busy}
+                                            disabled={busy || paymentAvailability !== "available"}
                                             onClick={() => startCheckout({ kind: "addon" })}
                                             className="inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-full border border-[#6F4E37] px-4 text-xs font-bold text-[#6F4E37] hover:bg-[#6F4E37]/10 disabled:opacity-50"
                                         >
@@ -507,6 +528,16 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                                         </button>
                                     </div>
                                 )}
+                            </div>
+                        )}
+
+                        {paymentAvailability !== "available" && (
+                            <div role="status" className="mt-4 rounded-xl border border-rule bg-sheet-2 px-4 py-3 text-sm font-semibold text-ink-2">
+                                {paymentAvailability === "paused"
+                                    ? l("الدفع الإلكتروني قيد التفعيل. تقدر تستخدم الامتحانات ضمن رصيد باقتك الحالي.", "Online payments are awaiting activation. You can use exams within your current plan allowance.")
+                                    : paymentAvailability === "loading"
+                                      ? l("بنتحقق من إتاحة الدفع…", "Checking payment availability…")
+                                      : l("تعذّر التأكد من إتاحة الدفع. اقفل النافذة وافتحها تاني للمحاولة.", "Could not check payment availability. Close and reopen this window to try again.")}
                             </div>
                         )}
 
@@ -526,7 +557,7 @@ export function SubscriptionQuotaBar({ refreshTrigger = 0 }: { refreshTrigger?: 
                             </button>
                             <button
                                 type="button"
-                                disabled={busy || selected.id === "free"}
+                                disabled={busy || selected.id === "free" || (selected.id !== "enterprise" && paymentAvailability !== "available")}
                                 onClick={handleUpgrade}
                                 className="oiq-btn-mint inline-flex h-11 items-center gap-2 rounded-full px-6 text-xs sm:text-sm font-bold text-[#FAF6F0] disabled:opacity-50"
                             >

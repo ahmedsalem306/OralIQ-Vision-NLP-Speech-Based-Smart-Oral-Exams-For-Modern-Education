@@ -1,25 +1,33 @@
 """
-Submitting an answer: the duplicate-grade hole, and the queue that keeps grading off the event loop.
+Submitting an answer: the duplicate-grade hole, and the queue that keeps grading off the request.
 
-No audio is sent, so the AI pipeline short-circuits and nothing here loads Whisper. What is under
-test is the endpoint's own bookkeeping, which is where the duplicate came from.
+Submit only stores the answer and its grading job; nothing here loads Whisper. The worker side is
+covered in test_grading_queue.py.
 """
-import anyio
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.endpoints import exams
+from app import worker
 from app.models.exam_submission import ExamSubmission
+from app.models.grading_job import GradingJob
 from app.models.question import Question
 
 
+def _verified_student(db, email: str, name: str):
+    """A student whose e-mail is verified and face/voice enrolled (tested elsewhere)."""
+    from app.core import security
+    from app.models.user import User
+    from app.tests.exam_helpers import ENROLLED
+    u = User(email=email, hashed_password=security.get_password_hash("password123"), full_name=name,
+             role="student", email_verified=True, **ENROLLED)
+    db.add(u)
+    db.commit()
+    return u
+
+
 @pytest.fixture(scope="module")
-def student_token(client: TestClient) -> str:
-    client.post("/api/v1/register", json={
-        "email": "submit-student@example.com",
-        "password": "password123",
-        "full_name": "Submit Student",
-    })
+def student_token(client: TestClient, db) -> str:
+    _verified_student(db, "submit-student@example.com", "Submit Student")
     r = client.post("/api/v1/login/access-token", data={
         "username": "submit-student@example.com",
         "password": "password123",
@@ -28,13 +36,18 @@ def student_token(client: TestClient) -> str:
     return r.json()["access_token"]
 
 
-@pytest.fixture(scope="module")
-def question(db) -> Question:
-    q = Question(text="اشرح قانون نيوتن الأول", model_answer="الجسم يحفظ حالته", keywords="نيوتن")
-    db.add(q)
-    db.commit()
-    db.refresh(q)
+def _exam(client, db, token, max_attempts=1) -> Question:
+    """A fresh one-question exam, opened by the student (access-check starts the sitting, H2)."""
+    from app.tests.exam_helpers import access_check, new_exam
+    q = new_exam(db, text="اشرح قانون نيوتن الأول", model_answer="الجسم يحفظ حالته", keywords="نيوتن",
+                 max_attempts=max_attempts)
+    access_check(client, {"Authorization": f"Bearer {token}"}, q.exam_token)
     return q
+
+
+@pytest.fixture()
+def question(client, db, student_token) -> Question:
+    return _exam(client, db, student_token)
 
 
 def _submit(client, token, question_id, key=None, name="Submit Student"):
@@ -55,8 +68,9 @@ def _submit(client, token, question_id, key=None, name="Submit Student"):
 
 def test_a_submission_is_stored_with_its_key(client, student_token, question):
     r = _submit(client, student_token, question.id, key="key-first-answer")
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text
     assert r.json()["id"]
+    assert r.json()["grading_status"] == "queued"
 
 
 def test_resending_the_same_key_returns_the_first_grade(client, student_token, question, db):
@@ -65,7 +79,7 @@ def test_resending_the_same_key_returns_the_first_grade(client, student_token, q
     appeared to fail used to submit again and the lecturer ended up with two grades for one answer.
     """
     first = _submit(client, student_token, question.id, key="key-retried-answer")
-    assert first.status_code == 200, first.text
+    assert first.status_code == 202, first.text
 
     again = _submit(client, student_token, question.id, key="key-retried-answer")
     assert again.status_code == 200, again.text
@@ -75,41 +89,50 @@ def test_resending_the_same_key_returns_the_first_grade(client, student_token, q
         ExamSubmission.submission_key == "key-retried-answer"
     ).count()
     assert rows == 1
+    jobs = db.query(GradingJob).filter(GradingJob.submission_id == first.json()["id"]).count()
+    assert jobs == 1
 
 
-def test_different_keys_are_different_answers(client, student_token, question):
-    """Deduplication must not swallow a genuine second attempt at the same question."""
-    a = _submit(client, student_token, question.id, key="key-attempt-a")
-    b = _submit(client, student_token, question.id, key="key-attempt-b")
+def test_different_keys_are_different_answers_only_within_the_attempt_limit(client, student_token, db):
+    """A new key is a new answer — counted against the exam's attempts (H2), never swallowed by dedup."""
+    q = _exam(client, db, student_token, max_attempts=2)
+    a = _submit(client, student_token, q.id, key="key-attempt-a")
+    assert a.status_code == 202, a.text
+    from app.tests.exam_helpers import access_check
+    access_check(client, {"Authorization": f"Bearer {student_token}"}, q.exam_token)   # 2nd sitting
+    b = _submit(client, student_token, q.id, key="key-attempt-b")
+    assert b.status_code == 202, b.text
     assert a.json()["id"] != b.json()["id"]
+    c = client.get(f"/api/v1/exams/access-check/{q.exam_token}", headers={"Authorization": f"Bearer {student_token}"})
+    assert c.status_code == 409 and c.json()["detail"]["code"] == "ATTEMPTS_EXHAUSTED"
 
 
 def test_a_submission_without_a_key_is_still_accepted(client, student_token, question, db):
     """Older clients predate the key; they must keep working, without dedup protection."""
     r = _submit(client, student_token, question.id)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 202, r.text
 
     row = db.query(ExamSubmission).filter(ExamSubmission.id == r.json()["id"]).one()
     assert row.submission_key is None
 
 
-def test_several_keyless_submissions_do_not_collide(client, student_token, question):
+def test_several_keyless_submissions_do_not_collide(client, student_token, db):
     """A unique index over NULLs would reject the second one; NULLs must stay exempt."""
-    first = _submit(client, student_token, question.id)
-    second = _submit(client, student_token, question.id)
-    assert first.status_code == 200 and second.status_code == 200, second.text
+    first = _submit(client, student_token, _exam(client, db, student_token).id)
+    second = _submit(client, student_token, _exam(client, db, student_token).id)
+    assert first.status_code == 202 and second.status_code == 202, second.text
     assert first.json()["id"] != second.json()["id"]
 
 
-def test_another_students_key_does_not_return_their_submission(client, student_token, question):
+def test_another_students_key_does_not_return_their_submission(client, student_token, question, db):
     """A submission_key is not a capability: presenting someone else's must not leak their grade."""
-    client.post("/api/v1/register", json={
-        "email": "submit-other@example.com", "password": "password123", "full_name": "Other",
-    })
+    _verified_student(db, "submit-other@example.com", "Other")
     other = client.post("/api/v1/login/access-token", data={
         "username": "submit-other@example.com", "password": "password123",
     }).json()["access_token"]
-    assert _submit(client, student_token, question.id, key="key-owned-by-first").status_code == 200
+    assert _submit(client, student_token, question.id, key="key-owned-by-first").status_code == 202
+    from app.tests.exam_helpers import access_check
+    access_check(client, {"Authorization": f"Bearer {other}"}, question.exam_token)
     r = _submit(client, other, question.id, key="key-owned-by-first")
     assert r.status_code == 409
 
@@ -118,7 +141,10 @@ def test_a_missing_question_is_rejected(client, student_token):
     assert _submit(client, student_token, 999_999, key="key-no-question").status_code == 404
 
 
-def test_submitting_requires_a_signed_in_user(client, question):
+def test_submitting_requires_a_signed_in_user(client, db):
+    question = Question(text="سؤال", model_answer="إجابة")
+    db.add(question)
+    db.commit()
     r = client.post("/api/v1/exams/submit", data={
         "question_id": str(question.id),
         "student_name": "Nobody",
@@ -129,59 +155,40 @@ def test_submitting_requires_a_signed_in_user(client, question):
 
 # ── Grading concurrency ───────────────────────────────────────────────────────
 
-def test_grading_runs_off_the_event_loop():
+def test_submit_does_not_grade_inside_the_request():
     """
-    Called straight from the async endpoint, a minute of Whisper froze the whole API: students
-    could not even load their next question while one answer was being graded. The pipeline is a
-    plain synchronous function now, handed to a worker thread by the endpoint.
+    Grading used to run inside this request: a class finishing together queued past the browser's
+    timeout. The endpoint now only stores the answer and its job; the worker grades it.
     """
     import inspect
-    assert not inspect.iscoroutinefunction(exams._run_ai_pipeline)
-    source = inspect.getsource(exams.submit_exam)
-    assert "anyio.to_thread.run_sync" in source
-    assert "_grading_limit" in source
+    from app.api.endpoints import exams
+    source = inspect.getsource(exams.submit_exam) + inspect.getsource(exams._accept_submission)
+    assert "run_ai_pipeline" not in source
+    assert "gq.enqueue" in source
 
 
 def test_the_number_of_grading_slots_is_bounded(monkeypatch):
     """Each job wants a few cores and about 2GB, so a whole class at once would exhaust memory."""
+    monkeypatch.delenv("GRADING_WORKER_CONCURRENCY", raising=False)
     monkeypatch.setenv("MAX_CONCURRENT_GRADING", "3")
-    assert exams._grading_slots() == 3
+    assert worker.worker_concurrency() == 3
 
     monkeypatch.delenv("MAX_CONCURRENT_GRADING")
-    monkeypatch.setattr(exams.os, "cpu_count", lambda: 16)
-    assert exams._grading_slots() == 4
+    monkeypatch.setattr(worker.os, "cpu_count", lambda: 16)
+    assert worker.worker_concurrency() == 4
 
-    monkeypatch.setattr(exams.os, "cpu_count", lambda: 2)
-    assert exams._grading_slots() == 1
+    monkeypatch.setattr(worker.os, "cpu_count", lambda: 2)
+    assert worker.worker_concurrency() == 1
+
+    monkeypatch.setenv("GRADING_WORKER_CONCURRENCY", "2")
+    assert worker.worker_concurrency() == 2
 
 
 def test_grading_slots_ignore_a_nonsense_value(monkeypatch):
+    monkeypatch.delenv("GRADING_WORKER_CONCURRENCY", raising=False)
     monkeypatch.setenv("MAX_CONCURRENT_GRADING", "none")
-    monkeypatch.setattr(exams.os, "cpu_count", lambda: 8)
-    assert exams._grading_slots() == 2
-
-
-def test_the_semaphore_admits_only_its_slot_count():
-    """Proves the queue is real: the third caller waits until one of the first two is done."""
-    async def scenario():
-        limit = anyio.Semaphore(2)
-        running = 0
-        peak = 0
-
-        async def job():
-            nonlocal running, peak
-            async with limit:
-                running += 1
-                peak = max(peak, running)
-                await anyio.sleep(0.01)
-                running -= 1
-
-        async with anyio.create_task_group() as tg:
-            for _ in range(6):
-                tg.start_soon(job)
-        return peak
-
-    assert anyio.run(scenario) == 2
+    monkeypatch.setattr(worker.os, "cpu_count", lambda: 8)
+    assert worker.worker_concurrency() == 2
 
 
 def test_whisper_threads_divide_the_machine_between_jobs(monkeypatch):

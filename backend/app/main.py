@@ -6,8 +6,13 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.api.api_router import api_router
 from app.core.database import engine, Base, ensure_migrations
 from app.models.user import User  # noqa: F401 — ensures all models are registered
-from app.core.config import is_dev_env, settings
-from jose import jwt as _jwt, JWTError as _JWTError
+from app.core.config import current_env, is_dev_env, is_production, parse_allowed_origins, settings
+from app.core.request_limits import MAX_BODY_SIZE, RequestSizeLimitMiddleware
+from app.core.privacy_telemetry import private_error_event
+from app.services.password_login import LOGIN_PATH, gate_for
+from app.core.speech_config import provider_name
+import jwt as _jwt
+from jwt import InvalidTokenError as _JWTError
 import hashlib
 import os
 import time
@@ -26,8 +31,12 @@ if _SENTRY_DSN:
         sentry_sdk.init(
             dsn=_SENTRY_DSN,
             integrations=[FastApiIntegration(), SqlalchemyIntegration()],
-            traces_sample_rate=0.1,   # 10% of requests for performance tracing
-            send_default_pii=False,   # never send passwords / tokens
+            traces_sample_rate=0,  # tracing spans may contain queries, URLs and answer data
+            send_default_pii=False,
+            max_request_body_size="never",
+            include_local_variables=False,
+            before_send=private_error_event,
+            before_breadcrumb=lambda breadcrumb, hint: None,
             environment=os.environ.get("ENV", "dev"),
             release=os.environ.get("RAILWAY_DEPLOYMENT_ID") or os.environ.get("SPACE_ID") or "local",
         )
@@ -38,7 +47,7 @@ else:
     print("[Startup] Sentry error tracking: DISABLED (SENTRY_DSN not set)")
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Required environment-variable checklist (12 keys)
+# Required environment-variable checklist (10 keys)
 # On startup: prints which keys are missing so ops can catch config mistakes.
 # ══════════════════════════════════════════════════════════════════════════════
 REQUIRED_ENV_KEYS = [
@@ -46,12 +55,10 @@ REQUIRED_ENV_KEYS = [
     "DATABASE_URL",
     "ALLOWED_ORIGINS",
     "GOOGLE_CLIENT_ID",
-    "PAYMOB_API_KEY",
-    "PAYMOB_HMAC_SECRET",
-    "PAYMOB_INTEGRATION_ID_CARD",
-    "PAYMOB_INTEGRATION_ID_WALLET",
-    "STRIPE_SECRET_KEY",
-    "STRIPE_WEBHOOK_SECRET",
+    "KASHIER_MERCHANT_ID",
+    "KASHIER_API_KEY",
+    "KASHIER_SECRET_KEY",
+    "KASHIER_MODE",
     "OPENAI_API_KEY",
     "SENTRY_DSN",
 ]
@@ -185,8 +192,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if path in ("/", "/health", "/debug"):
             return await call_next(request)
 
+        if path == LOGIN_PATH and request.method == "POST":
+            # Password login has account/failure throttles and bounded CPU admission.
+            # Do not also apply the 20/IP auth or 300/IP anonymous request allowance.
+            ip = _client_ip(request)
+            try:
+                gate_for(request).preflight(ip)
+            except HTTPException as error:
+                return JSONResponse(status_code=error.status_code, content={"detail": error.detail}, headers=error.headers)
+            request.state.password_login_ip = ip
+            request.state.password_login_preflight = True
+            return await call_next(request)
+
         # Strict brute-force rate limit on login & registration endpoints (per IP)
-        if path in ("/api/v1/login/access-token", "/api/v1/register", "/api/v1/login/google"):
+        if path in ("/api/v1/register", "/api/v1/login/google",
+                    "/api/v1/auth/verify-email", "/api/v1/auth/resend-verification",
+                    "/api/v1/auth/email-verification/request"):
             ip_key = "auth:" + _client_ip(request)
             if not auth_rate_limiter.is_allowed(ip_key):
                 return JSONResponse(
@@ -207,47 +228,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 # ══════════════════════════════════════════════════════════════════════════════
 # Request Size Limit Middleware (prevent abuse with huge uploads)
 # ══════════════════════════════════════════════════════════════════════════════
-MAX_BODY_SIZE = 50 * 1024 * 1024  # 50MB max (exam recordings can be large)
-
-
-class RequestSizeLimitMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                if int(content_length) > MAX_BODY_SIZE:
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": "Request body too large. Maximum is 50MB."},
-                    )
-            except ValueError:
-                return JSONResponse(
-                    status_code=400,
-                    content={"detail": "Invalid Content-Length header."},
-                )
-        return await call_next(request)
-
-
 # ══════════════════════════════════════════════════════════════════════════════
 # Background model preloading
 # ══════════════════════════════════════════════════════════════════════════════
 def _preload_models():
-    """Background thread: pre-load AI models so they're ready for first request."""
+    """Background thread: pre-load the models the API itself serves (biometrics).
+
+    Whisper and SBERT are not loaded here: answers are graded by the worker process
+    (app/worker.py), which loads its own copy once. Loading them in the API too would hold a
+    second ~2GB copy for nothing; /speech/transcribe still loads Whisper lazily if it is used.
+    """
     print("\n" + "=" * 50)
     print("[Startup] Pre-loading AI models in background...")
     print("=" * 50)
-
-    try:
-        from app.services.speech_ai import speech_analyzer
-        _ = speech_analyzer.model
-    except Exception as e:
-        print(f"[Startup] Whisper pre-load failed (will retry on first request): {e}")
-
-    try:
-        from app.services.nlp_ai import nlp_analyzer
-        _ = nlp_analyzer.model
-    except Exception as e:
-        print(f"[Startup] SBERT pre-load failed (will retry on first request): {e}")
 
     try:
         from app.services.voice_ai import voice_service
@@ -280,26 +273,63 @@ def _preload_models():
 # Application Factory
 # ══════════════════════════════════════════════════════════════════════════════
 def _init_database():
-    """Create tables + run idempotent migrations. Runs in a background thread so a slow or
-    locked database can never keep the HTTP server from starting (HF health checks)."""
+    """Finish schema setup before serving traffic or starting the grading worker."""
     try:
         Base.metadata.create_all(bind=engine)
     except Exception as e:
+        if is_production():
+            raise RuntimeError("Database schema initialization failed") from e
         print(f"[Startup] create_all failed: {e}")
     try:
-        ensure_migrations()
+        result = ensure_migrations()
+        if is_production() and not (result and result.get("ok")):
+            raise RuntimeError("Database migration did not complete")
     except Exception as e:
+        if is_production():
+            raise RuntimeError("Database migration failed") from e
         print(f"[Startup] migrations failed: {e}")
     _log_key_check()
+
+
+def _start_grading_worker():
+    from app.services.grading_supervisor import supervisor, worker_mode
+    mode = worker_mode()
+    print(f"[Startup] Grading worker mode: {mode}")
+    if mode == "embedded":
+        supervisor.start()
+
+
+def _stop_grading_worker():
+    from app.services.grading_supervisor import supervisor
+    supervisor.stop()
+
+
+def _check_database_reachable():
+    """Production only: refuse to start (instead of serving 500s) when the database can't be reached."""
+    if is_production():
+        from app.core.database import verify_database_connection
+        verify_database_connection()
+        print("[Startup] Database connection: OK")
+
+
+def _api_docs_settings() -> dict:
+    """Interactive docs and the OpenAPI schema describe every endpoint: development only."""
+    if is_dev_env():
+        return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
 
 app = FastAPI(
     title="OralIQ API",
     description="Production-grade backend for OralIQ Smart Oral Exams",
     version="2.0.0",
-    on_startup=[lambda: threading.Thread(target=_init_database, daemon=True).start()],
-    docs_url="/docs" if is_dev_env() else None,
-    redoc_url=None,
+    on_startup=[
+        _check_database_reachable,
+        _init_database,
+        _start_grading_worker,
+    ],
+    on_shutdown=[_stop_grading_worker],
+    **_api_docs_settings(),
 )
 
 # ── Middleware Stack (order matters: last added = first executed) ──
@@ -309,24 +339,9 @@ app.add_middleware(RequestSizeLimitMiddleware)
 
 
 def _allowed_origins() -> list[str]:
-    raw = os.environ.get("ALLOWED_ORIGINS", "").strip()
-    is_dev = os.environ.get("ENV", "dev") == "dev"
-
-    if not raw:
-        if is_dev:
-            return ["*"]
-        raise RuntimeError(
-            "ALLOWED_ORIGINS is not set. List the sites that may call this API, comma separated:\n"
-            '  ALLOWED_ORIGINS="https://oraliq.com,https://www.oraliq.com"'
-        )
-
-    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
-    if "*" in origins and not is_dev:
-        raise RuntimeError(
-            'ALLOWED_ORIGINS is "*", which allows every site on the internet. '
-            "Name the real origins instead."
-        )
-    return origins
+    # Rules live in app.core.config (production: required, https, exact, no "*"), which also
+    # checks them before anything starts; this is the value handed to the CORS middleware.
+    return parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS", ""), current_env())
 
 
 ALLOWED_ORIGINS = _allowed_origins()
@@ -395,6 +410,7 @@ def health_check():
     from app.services.voice_ai import voice_service
     from app.services.face_biometrics import EMBEDDING_DIM, face_biometrics_service
     from app.services.gaze_ai import gaze_ai_service
+    from app.services.grading_supervisor import worker_mode
 
     voice_status = voice_service.get_status()
     face_status = face_biometrics_service.get_status()
@@ -402,16 +418,19 @@ def health_check():
 
     return {
         "status": "ok",
+        # Whisper and SBERT live in the grading worker process; see /api/v1/exams/grading/metrics.
+        "grading_worker": worker_mode(),
         "models": {
-            "whisper": "ready" if speech_analyzer.is_ready() else "not_loaded",
-            "sbert": "ready" if nlp_analyzer.is_ready() else "not_loaded",
+            "whisper": "ready" if speech_analyzer.is_ready() else "in_worker",
+            "sbert": "ready" if nlp_analyzer.is_ready() else "in_worker",
             "anti_cheat": "ready",
             "voice_biometrics": "ready" if voice_status["ready"] else voice_status["engine"],
             "face_id": "ready" if face_status.get("ready") else ("error" if face_status.get("error") else "lazy"),
             "gaze": "ready" if gaze_status.get("ready") else ("error" if gaze_status.get("error") else "lazy"),
         },
         "config": {} if not is_dev_env() else {
-            "whisper_model": speech_analyzer.MODEL_SIZE,
+            "whisper_model": speech_analyzer.active_model,
+            "speech_provider": provider_name(),
             "anti_cheat_alerts": list(face_analyzer.ALERT_WEIGHTS.keys()),
             "voice_engine": voice_status["engine"],
             "voice_embedding_dim": voice_status["embedding_dim"],
@@ -425,10 +444,10 @@ def health_check():
 @app.get("/health/keys")
 def health_keys():
     """
-    Returns which of the 12 required env vars are present vs missing.
-    Intentionally public (no auth) so a deploy script can check config
-    without a token — but we NEVER expose the actual values.
+    Development-only configuration diagnostics; never returns secret values.
     """
+    if not is_dev_env():
+        raise HTTPException(status_code=404, detail="Not found")
     result = _check_required_keys()
     all_ok = len(result["missing"]) == 0
     return {
@@ -450,6 +469,7 @@ async def http_exception_handler(request, exc: StarletteHTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
+        headers=exc.headers,
     )
 
 
@@ -467,5 +487,6 @@ async def global_exception_handler(request, exc):
 
 
 # Start background model preloading after the app is fully configured
-_preload_thread = threading.Thread(target=_preload_models, daemon=True)
-_preload_thread.start()
+if current_env() != "test" and os.environ.get("API_PRELOAD_MODELS", "1").strip().lower() not in ("0", "false", "no"):
+    _preload_thread = threading.Thread(target=_preload_models, daemon=True)
+    _preload_thread.start()

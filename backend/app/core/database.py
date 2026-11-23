@@ -3,15 +3,39 @@ from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import QueuePool, StaticPool
 
-# PostgreSQL via DATABASE_URL (production / Supabase); otherwise SQLite for local dev
-DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip() or None
-if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+from app.core.config import ConfigError, current_env, database_url_problem
 
-if DATABASE_URL:
-    # ── Production: PostgreSQL with high-concurrency connection pooling ──
+
+def _resolve_database_url() -> str:
+    """
+    Production: DATABASE_URL is required and must be PostgreSQL — no SQLite fallback, never /tmp.
+    Development: DATABASE_URL if given (SQLite or PostgreSQL), else a SQLite file in backend/data.
+    Tests: DATABASE_URL if given, else an in-memory SQLite database (nothing written to disk).
+    """
+    env = current_env()
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    if env == "production":
+        problem = database_url_problem(url)
+        if problem:
+            raise ConfigError(problem)
+        return url
+    if url:
+        return url
+    if env == "test":
+        return "sqlite://"
+    data_dir = Path(__file__).resolve().parents[2] / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{(data_dir / 'interview_ai.db').as_posix()}"
+
+
+DATABASE_URL = _resolve_database_url()
+
+if not DATABASE_URL.startswith("sqlite"):
+    # ── PostgreSQL with high-concurrency connection pooling ──
     engine = create_engine(
         DATABASE_URL,
         pool_size=int(os.environ.get("DB_POOL_SIZE", "30")),
@@ -23,16 +47,11 @@ if DATABASE_URL:
         connect_args={"connect_timeout": 10},
         echo=False,
     )
+elif DATABASE_URL in ("sqlite://", "sqlite:///:memory:"):
+    # ── In-memory SQLite (tests): one shared connection so every session sees the same data ──
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False}, poolclass=StaticPool)
 else:
-    # ── SQLite fallback with high-concurrency WAL + memory-mapped I/O ──
-    if os.name == "nt":
-        data_dir = Path(__file__).resolve().parents[2] / "data"
-    else:
-        hf_data = Path("/data")
-        data_dir = hf_data if hf_data.exists() and os.access(hf_data, os.W_OK) else Path("/tmp")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    sqlite_file = data_dir / "interview_ai.db"
-    DATABASE_URL = f"sqlite:///{sqlite_file.as_posix()}"
+    # ── SQLite file (development) with high-concurrency WAL + memory-mapped I/O ──
     engine = create_engine(
         DATABASE_URL,
         connect_args={"check_same_thread": False, "timeout": 15},
@@ -41,6 +60,7 @@ else:
         pool_pre_ping=True,
     )
 
+if DATABASE_URL.startswith("sqlite"):
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
@@ -55,6 +75,23 @@ else:
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
+
+
+def verify_database_connection() -> None:
+    """
+    One round trip to the database. Production calls it at startup, so a wrong host, password or
+    database name stops the process with a clear message instead of serving 500s. The driver's own
+    message is left out: it can echo the host and user of the connection string.
+    """
+    from sqlalchemy import text
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as e:
+        raise ConfigError(
+            f"Could not connect to the database in DATABASE_URL ({type(e).__name__}). "
+            "Check the host, port, user, password and database name, and that this server may reach it."
+        ) from None
 
 
 def _migration_engine():
@@ -147,6 +184,20 @@ def run_migrations():
         _exec_ddl("CREATE INDEX IF NOT EXISTS ix_users_plan_tier ON users (plan_tier)")
 
         if "questions" in table_names:
+            # Exams that existed before attempt limits get 1 attempt, the product default.
+            ine = "IF NOT EXISTS " if is_pg else ""
+            for column in ("opens_at", "closes_at"):
+                _add_column("questions", column,
+                            f"ALTER TABLE questions ADD COLUMN {ine}{column} TIMESTAMP")
+            _add_column("questions", "max_attempts",
+                        f"ALTER TABLE questions ADD COLUMN {ine}max_attempts INTEGER NOT NULL DEFAULT 1")
+            # Existing exams keep publishing by hand (their per-answer grade_visible is untouched).
+            _add_column("questions", "results_policy",
+                        f"ALTER TABLE questions ADD COLUMN {ine}results_policy VARCHAR(16) NOT NULL DEFAULT 'manual'")
+            _add_column("questions", "results_published_at",
+                        f"ALTER TABLE questions ADD COLUMN {ine}results_published_at TIMESTAMP")
+            _add_column("questions", "results_published_by",
+                        f"ALTER TABLE questions ADD COLUMN {ine}results_published_by INTEGER")
             _exec_ddl("CREATE INDEX IF NOT EXISTS ix_questions_creator_id ON questions (creator_id)")
             _exec_ddl("CREATE INDEX IF NOT EXISTS ix_questions_exam_token ON questions (exam_token)")
             _exec_ddl("CREATE INDEX IF NOT EXISTS ix_questions_group_token ON questions (group_token, order_index)")
@@ -155,9 +206,22 @@ def run_migrations():
             if is_pg:
                 _add_column("exam_submissions", "face_score", "ALTER TABLE exam_submissions ADD COLUMN IF NOT EXISTS face_score DOUBLE PRECISION")
                 _add_column("exam_submissions", "submission_key", "ALTER TABLE exam_submissions ADD COLUMN IF NOT EXISTS submission_key VARCHAR")
+                _add_column("exam_submissions", "grading_status", "ALTER TABLE exam_submissions ADD COLUMN IF NOT EXISTS grading_status VARCHAR(16) NOT NULL DEFAULT 'completed'")
             else:
                 _add_column("exam_submissions", "face_score", "ALTER TABLE exam_submissions ADD COLUMN face_score FLOAT")
                 _add_column("exam_submissions", "submission_key", "ALTER TABLE exam_submissions ADD COLUMN submission_key VARCHAR")
+                _add_column("exam_submissions", "grading_status", "ALTER TABLE exam_submissions ADD COLUMN grading_status VARCHAR(16) NOT NULL DEFAULT 'completed'")
+            # H1 evidence columns and H2 sitting/attempt: NULL on existing rows (left exactly as graded;
+            # NULLs never collide in the unique indexes below).
+            for col, col_type in (("face_verification", "VARCHAR(16)"), ("face_checks", "INTEGER"),
+                                  ("integrity_status", "VARCHAR(24)"), ("client_alerts", "TEXT"),
+                                  ("exam_sitting_id", "INTEGER"), ("attempt_no", "INTEGER")):
+                ine = "IF NOT EXISTS " if is_pg else ""
+                _add_column("exam_submissions", col, f"ALTER TABLE exam_submissions ADD COLUMN {ine}{col} {col_type}")
+            _exec_ddl("CREATE UNIQUE INDEX IF NOT EXISTS ux_exam_submissions_attempt "
+                      "ON exam_submissions (student_id, question_id, attempt_no)")
+            _exec_ddl("CREATE UNIQUE INDEX IF NOT EXISTS ux_exam_submissions_sitting_question "
+                      "ON exam_submissions (exam_sitting_id, question_id)")
 
             _exec_ddl(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_exam_submissions_submission_key "
@@ -173,7 +237,26 @@ def run_migrations():
 
         if "payments" in table_names:
             _exec_ddl("CREATE INDEX IF NOT EXISTS ix_payments_user_status ON payments (user_id, status)")
+            # H8: gateway order kept after payment (refund mapping), one open payment per account,
+            # pending -> review after 24h, refunds. NULL on existing rows: legacy pending payments
+            # are still found by the checkout's status query, only the index does not cover them.
+            ine = "IF NOT EXISTS " if is_pg else ""
+            for col, col_type in (("provider_order_ref", "VARCHAR(128)"), ("open_slot", "INTEGER"),
+                                  ("checkout_url", "TEXT"), ("checkout_expires_at", "TIMESTAMP"),
+                                  ("review_at", "TIMESTAMP"), ("refunded_at", "TIMESTAMP"),
+                                  ("refunded_amount_minor", "INTEGER")):
+                _add_column("payments", col, f"ALTER TABLE payments ADD COLUMN {ine}{col} {col_type}")
+            for ddl in ("CREATE INDEX IF NOT EXISTS ix_payments_provider_order_ref ON payments (provider_order_ref)",
+                        "CREATE UNIQUE INDEX IF NOT EXISTS ux_payments_one_open ON payments (user_id, open_slot)"):
+                try:
+                    _exec_ddl(ddl)
+                except Exception as e:  # never block the remaining patches on one index
+                    print(f"[DB Migration] WARNING: {ddl.split(' ON ')[0]} failed: {e}")
 
+        if "grading_jobs" in table_names:
+            ine = "IF NOT EXISTS " if is_pg else ""
+            _add_column("grading_jobs", "audio_limit_seconds",
+                        f"ALTER TABLE grading_jobs ADD COLUMN {ine}audio_limit_seconds INTEGER")
         _run_billing_migrations(is_pg, "questions" in table_names)
 
         print("[DB Migration] All patches and scalability indexes applied successfully")
@@ -198,6 +281,10 @@ def _run_billing_migrations(is_pg: bool, has_questions: bool) -> None:
         ("plan_expires_at", "TIMESTAMP"),
         ("cycle_started_at", "TIMESTAMP"),
         ("cycle_exams_used", "INTEGER DEFAULT 0"),
+        ("lifetime_attempts_started", "INTEGER DEFAULT 0"),
+        ("cycle_attempts_started", "INTEGER DEFAULT 0"),
+        ("custom_max_attempts", "INTEGER"),
+        ("bonus_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("bonus_exams", "INTEGER DEFAULT 0"),
         ("custom_max_exams", "INTEGER"),
         ("custom_max_students", "INTEGER"),
@@ -225,6 +312,29 @@ def _run_billing_migrations(is_pg: bool, has_questions: bool) -> None:
                 ")"
             ))
     _exec_ddl("CREATE INDEX IF NOT EXISTS ix_users_owner_id ON users (owner_id)")
+    _run_email_ownership_migrations(is_pg)
+
+
+def _run_email_ownership_migrations(is_pg: bool) -> None:
+    """
+    E-mail ownership columns. Existing accounts get email_verified = FALSE (nobody proved the
+    address) and requires_email_verification = FALSE (they predate the check, so they are not
+    locked out). New sign-ups are inserted with requires_email_verification = TRUE by the model.
+    """
+    false = "FALSE" if is_pg else "0"
+    columns = [
+        ("email_verified", f"BOOLEAN NOT NULL DEFAULT {false}"),
+        ("email_verified_at", "TIMESTAMP"),
+        ("requires_email_verification", f"BOOLEAN NOT NULL DEFAULT {false}"),
+        ("google_sub", "VARCHAR(255)"),
+        ("token_version", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col, col_type in columns:
+        if is_pg:
+            _add_column("users", col, f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {col_type}")
+        else:
+            _add_column("users", col, f"ALTER TABLE users ADD COLUMN {col} {col_type}")
+    _exec_ddl("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)")
 
 
 _migrations_applied = False

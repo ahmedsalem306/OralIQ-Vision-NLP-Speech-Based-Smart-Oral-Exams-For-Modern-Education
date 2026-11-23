@@ -69,6 +69,9 @@ export function LoginPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [notice, setNotice] = useState("");
+    // Correct password, but the sign-up's e-mail was never confirmed.
+    const [unverified, setUnverified] = useState(false);
+    const [resendNote, setResendNote] = useState("");
 
     const [formData, setFormData] = useState({
         email: "",
@@ -109,6 +112,9 @@ export function LoginPage() {
             navigate(redirectTo);
         } catch (err: unknown) {
             const res = (err as { response?: { status?: number; data?: { detail?: unknown } } })?.response;
+            const code = (res?.data?.detail as { code?: string } | undefined)?.code;
+            setUnverified(res?.status === 403 && code === "EMAIL_NOT_VERIFIED");
+            setResendNote("");
             setError(
                 res?.status === 400 && res.data?.detail !== "Inactive user"
                     ? l("البريد الإلكتروني أو كلمة المرور غير صحيحة.", "Invalid email or password. Please try again.")
@@ -169,6 +175,25 @@ export function LoginPage() {
                     {error && (
                         <div className="mb-6 rounded-xl border border-mark/35 bg-mark-wash px-4 py-3 text-sm font-bold text-mark">
                             {error}
+                            {unverified && (
+                                <div className="mt-2 font-medium text-ink-2">
+                                    <button
+                                        type="button"
+                                        className="font-bold text-pen underline underline-offset-4"
+                                        onClick={async () => {
+                                            try {
+                                                await api.post("/auth/resend-verification", { email: formData.email.trim() });
+                                                setResendNote(l("استلمنا طلب إعادة الإرسال. راجع بريدك والـ Spam. لو ماوصلتش رسالة، حاول تاني لاحقًا.", "Your resend request has been received. Check your inbox and spam. If no message arrives, try again later."));
+                                            } catch (e) {
+                                                setResendNote(getApiErrorMessage(e));
+                                            }
+                                        }}
+                                    >
+                                        {l("ابعت رابط التأكيد تاني", "Send the confirmation link again")}
+                                    </button>
+                                    {resendNote && <p className="mt-1 text-xs">{resendNote}</p>}
+                                </div>
+                            )}
                         </div>
                     )}
 

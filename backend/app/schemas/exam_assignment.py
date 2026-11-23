@@ -17,6 +17,8 @@ class AssignedExamOut(BaseModel):
     question_difficulty: Optional[str] = None
     exam_token: Optional[str] = None
     assigned_by_name: Optional[str] = None
+    opens_at: Optional[str] = None
+    closes_at: Optional[str] = None
 
     class Config:
         from_attributes = True

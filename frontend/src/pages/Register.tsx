@@ -21,6 +21,9 @@ export default function RegisterPage() {
     const [showPassword, setShowPassword] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
+    // After sign-up: the address the confirmation link went to (no session until it is used).
+    const [sentTo, setSentTo] = useState("");
+    const [resendNote, setResendNote] = useState("");
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const rawRedirect = searchParams.get("redirect") || "";
@@ -45,26 +48,30 @@ export default function RegisterPage() {
         setLoading(true);
         setError("");
         try {
+            // The account stays unverified until the e-mailed link is opened with this password;
+            // the answer is the same whether or not the address was already registered.
             await api.post("/register", { email: email.trim(), password, full_name: fullName.trim(), role });
-            const params = new URLSearchParams();
-            params.append("username", email.trim());
-            params.append("password", password);
-            const response = await api.post("/login/access-token", params);
-            localStorage.setItem("token", response.data.access_token);
-            const dest = (role === "lecturer" || role === "hr" || role === "admin") ? "/dashboard" : redirectTo;
-            navigate(dest);
+            setSentTo(email.trim());
+            setResendNote("");
         } catch (err: unknown) {
             const e2 = err as { response?: { status?: number; data?: { detail?: unknown } } };
-            const detail = e2?.response?.data?.detail;
-            if (typeof detail === "string" && detail.includes("already exists")) {
-                setError(l("البريد ده مسجّل قبل كده. سجّل دخول بدل ما تعمل حساب جديد.", "This email already has an account. Sign in instead."));
-            } else if (e2?.response?.status === 422) {
+            if (e2?.response?.status === 422) {
                 setError(l("راجع البريد الإلكتروني، شكله مش مكتوب صح.", "Check the email address — it doesn't look right."));
             } else {
                 setError(getApiErrorMessage(err, l("تعذّر إنشاء الحساب. جرّب تاني بعد لحظات.", "Couldn't create the account. Try again shortly.")));
             }
         } finally {
             setLoading(false);
+        }
+    };
+
+    const resend = async () => {
+        setResendNote("");
+        try {
+            await api.post("/auth/resend-verification", { email: sentTo });
+            setResendNote(l("استلمنا طلب إعادة الإرسال. راجع بريدك والـ Spam. لو ماوصلتش رسالة، حاول تاني لاحقًا.", "Your resend request has been received. Check your inbox and spam. If no message arrives, try again later."));
+        } catch (err) {
+            setResendNote(getApiErrorMessage(err));
         }
     };
 
@@ -113,6 +120,27 @@ export default function RegisterPage() {
                         </div>
                     )}
 
+                    {sentTo ? (
+                        <div data-reg-item className="rounded-xl border border-rule bg-sheet px-5 py-5 text-ink" role="status">
+                            <p className="text-lg font-bold">{l("استلمنا طلبك", "Request received")}</p>
+                            <p className="mt-2 text-sm text-ink-2 leading-relaxed">
+                                {l(
+                                    "راجع بريدك والرسائل غير المرغوبة لرابط التأكيد. لو وصلتك رسالة، افتح الرابط واكتب نفس كلمة المرور اللي اخترتها. لو ماوصلتش، حاول تاني لاحقًا أو ارجع لتسجيل الدخول واستخدم Google.",
+                                    "Check your inbox and spam for a confirmation link. If a message arrives, open the link and enter the password you chose. If none arrives, try again later or return to sign-in and continue with Google.",
+                                )}
+                            </p>
+                            <p className="mt-2 text-sm font-bold text-ink [overflow-wrap:anywhere]" dir="ltr">{sentTo}</p>
+                            <div className="mt-4 flex flex-wrap gap-3 text-sm">
+                                <button type="button" onClick={resend} className="font-bold text-pen underline underline-offset-4">
+                                    {l("ابعت الرابط تاني", "Send the link again")}
+                                </button>
+                                <button type="button" onClick={() => setSentTo("")} className="font-bold text-ink-2 underline underline-offset-4">
+                                    {l("غيّر البريد", "Use a different e-mail")}
+                                </button>
+                            </div>
+                            {resendNote && <p className="mt-3 text-xs text-ink-2">{resendNote}</p>}
+                        </div>
+                    ) : (
                     <form onSubmit={handleRegister} className="space-y-4" noValidate>
                         {!forcedRole && (
                             <div data-reg-item className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup">
@@ -217,6 +245,7 @@ export default function RegisterPage() {
                         </div>
 
                     </form>
+                    )}
 
                     {/* Sign up with Google */}
                     <GoogleSignInButton

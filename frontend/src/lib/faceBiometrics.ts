@@ -59,10 +59,15 @@ export async function buildFaceEnrollForm(
     return fd;
 }
 
-export async function buildFaceVerifyForm(video: HTMLVideoElement): Promise<FormData> {
+/**
+ * One frame for POST /face/verify. With examToken the server records the check for that exam,
+ * and the answer's face score is computed from those records (the browser never sends a score).
+ */
+export async function buildFaceVerifyForm(video: HTMLVideoElement, examToken?: string): Promise<FormData> {
     const fd = new FormData();
     const blob = await captureVideoJpeg(video, 0.7, 640);
     fd.append("image", blob, "verify.jpg");
+    if (examToken) fd.append("exam_token", examToken);
     return fd;
 }
 

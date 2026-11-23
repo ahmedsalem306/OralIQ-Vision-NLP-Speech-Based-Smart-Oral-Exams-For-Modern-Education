@@ -54,7 +54,7 @@ export default function MessagesPage() {
 
     const start = (token: string) => {
         localStorage.setItem("pendingExamToken", token);
-        navigate("/exam/start");
+        navigate(`/exam/start?token=${encodeURIComponent(token)}`);
     };
 
     const dismiss = (token: string) => {

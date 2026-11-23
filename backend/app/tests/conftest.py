@@ -1,3 +1,15 @@
+import os
+
+# The run mode has no default any more; the suite runs explicitly as "test" (in-memory database,
+# in-memory signing key, nothing written into the project).
+os.environ["ENV"] = "test"
+os.environ.pop("SPACE_ID", None)
+# A developer's server environment must never turn unit tests into real mail sends.
+os.environ["EMAIL_BACKEND"] = "memory"
+os.environ.pop("EMAIL_DELIVERY_MODE", None)
+# The API would otherwise start a real grading worker process (Whisper and all) on startup.
+os.environ.setdefault("GRADING_WORKER_MODE", "off")
+
 import pytest
 from typing import Generator
 from fastapi.testclient import TestClient
@@ -17,6 +29,12 @@ engine = create_engine(
     poolclass=StaticPool,
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+@pytest.fixture(autouse=True)
+def isolated_password_login_limits():
+    from app.services.password_login import PasswordLoginGate
+    app.state.password_login_gate = PasswordLoginGate()
 
 
 @pytest.fixture(scope="module")

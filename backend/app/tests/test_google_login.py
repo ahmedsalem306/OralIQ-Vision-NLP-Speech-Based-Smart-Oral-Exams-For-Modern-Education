@@ -8,7 +8,7 @@ import time
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt
+import jwt
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -27,6 +27,7 @@ def _claims(**over):
     c = {
         "aud": CLIENT_ID,
         "iss": "https://accounts.google.com",
+        "sub": "109876543210987654321",
         "exp": str(int(time.time()) + 600),
         "email": "New.User@Gmail.com",
         "email_verified": "true",

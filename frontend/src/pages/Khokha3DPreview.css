@@ -1,0 +1,57 @@
+.khokha-studio { --studio-paper: #f8f4ec; --studio-ink: #553626; --studio-muted: #8b7767; --studio-rule: #e2d7c8; min-height: 100dvh; background: var(--studio-paper); color: var(--studio-ink); }
+.khokha-studio button, .khokha-studio a { -webkit-tap-highlight-color: transparent; }
+.khokha-studio button { cursor: pointer; }
+.khokha-studio button:focus-visible, .khokha-studio a:focus-visible { outline: 2px solid #b95b3f; outline-offset: 4px; }
+.khokha-studio__header { height: 88px; max-width: 1400px; margin: auto; padding: 0 5%; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--studio-rule); }
+.khokha-studio__header > span { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--studio-muted); }
+.khokha-studio__header i { width: 24px; height: 1px; background: #be9e6e; }
+.khokha-studio__header > a:last-child { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.khokha-studio__layout { max-width: 1360px; margin: 0 auto; padding: 36px 5% 28px; display: grid; grid-template-columns: minmax(320px, .85fr) minmax(0, 1.3fr); align-items: center; gap: 64px; }
+.khokha-studio__intro { padding-block: 16px; }
+.khokha-studio__eyebrow { display: flex; align-items: center; gap: 9px; font-size: 12px; font-weight: 700; color: var(--studio-muted); }
+.khokha-studio__eyebrow span { width: 6px; height: 6px; border-radius: 100%; background: #9d9e66; }
+.khokha-studio h1 { font-family: var(--font-display, inherit); font-size: clamp(52px, 6.2vw, 84px); line-height: 1.18; font-weight: 600; margin: 23px 0 20px; letter-spacing: -.035em; }
+.khokha-studio h1 em { color: #c27051; font-style: normal; }
+.khokha-studio__description { font-size: 15px; line-height: 1.95; color: var(--studio-muted); }
+.khokha-studio__expressions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; margin-top: 28px; }
+.khokha-studio__expressions button { border: 1px solid var(--studio-rule); border-radius: 13px; min-height: 64px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 6px; color: #8c7561; font-size: 12px; background: transparent; transition: background 160ms ease, border-color 160ms ease, color 160ms ease; }
+.khokha-studio__expressions button:hover { border-color: #bb9a7b; }
+.khokha-studio__expressions button[aria-pressed="true"] { background: #71503a; border-color: #71503a; color: #fff8e9; }
+.khokha-studio__quote { border-inline-start: 2px solid #c5aa78; padding-inline-start: 17px; margin-top: 27px; min-height: 91px; }
+.khokha-studio__quote > span { font-size: 10px; font-weight: 700; color: #a08b75; }
+.khokha-studio__quote p { font-size: 17px; line-height: 1.8; padding-top: 6px; }
+.khokha-studio__speak { margin-top: 20px; display: flex; gap: 10px; align-items: center; justify-content: center; width: 100%; min-height: 49px; background: #efe6d9; border: 1px solid #dfcfba; border-radius: 12px; font-size: 12px; font-weight: 700; }
+.khokha-studio__speak[aria-pressed="true"] { background: #e5d4bf; }
+.khokha-studio__note { color: #a08d79; font-size: 10px; margin-top: 9px; text-align: center; }
+.khokha-studio__stage { position: relative; align-self: stretch; min-height: 640px; background: #eee7dc; border: 1px solid #e3d8c8; border-radius: 160px 160px 22px 22px; overflow: hidden; display: flex; flex-direction: column; }
+.khokha-studio__stage-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 14px; padding: 25px 20px 0; position: relative; z-index: 2; }
+.khokha-studio__stage-top > span { font-size: 10px; display: flex; align-items: center; gap: 6px; color: #8e7862; }
+.khokha-studio__stage-top i { width: 5px; height: 5px; border-radius: 100%; background: #8b9662; }
+.khokha-studio__stage-top [role="group"] { display: flex; background: #ffffff52; border: 1px solid #d8cbb8; border-radius: 100px; padding: 3px; }
+.khokha-studio__stage-top button { font-size: 10px; padding: 6px 11px; border-radius: 100px; color: #9b826b; }
+.khokha-studio__stage-top button[aria-pressed="true"] { background: #fffaf1; color: #684932; box-shadow: 0 1px 4px #6243240c; }
+.khokha-studio__viewport { width: 100%; min-height: 500px; flex: 1; position: relative; overflow: hidden; }
+.khokha-studio__surface { position: absolute; inset: 0; }
+.khokha-studio__viewport canvas { display: block; width: 100%; height: 100%; position: absolute; inset: 0; touch-action: none; cursor: grab; }
+.khokha-studio__viewport canvas:active { cursor: grabbing; }
+.khokha-studio__reference { min-height: 500px; flex: 1; position: relative; display: grid; place-items: center; }
+.khokha-studio__reference img { width: 100%; height: 100%; position: absolute; inset: 0; object-fit: contain; }
+.khokha-studio__reference > span { position: absolute; bottom: 12px; background: #fff9eddf; padding: 8px 12px; border-radius: 20px; color: #876c55; font-size: 10px; }
+.khokha-studio__orbit { padding: 0 20px 22px; display: flex; flex-direction: column; align-items: center; gap: 11px; }
+.khokha-studio__orbit > span { color: #9b826c; font-size: 10px; }
+.khokha-studio__orbit [role="group"] { display: flex; align-items: center; gap: 5px; }
+.khokha-studio__orbit button { display: grid; place-items: center; border: 1px solid #d7c7b1; border-radius: 100px; min-width: 48px; min-height: 34px; padding-inline: 11px; font-size: 10px; color: #80634a; background: #fffaf03d; }
+.khokha-studio__orbit button[aria-pressed="true"] { color: #fff8eb; background: #71503a; }
+.khokha-studio__orbit button:disabled { opacity: .35; cursor: default; }
+.khokha-studio__fallback { position: absolute; inset: 0; background: #eee7dc; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.khokha-studio__fallback img { max-width: 100%; max-height: 85%; object-fit: contain; }
+.khokha-studio__fallback p { max-width: 280px; font-size: 12px; text-align: center; padding: 14px; line-height: 1.7; }
+.khokha-studio__fallback button { border: 1px solid #b59d7e; border-radius: 12px; padding: 12px 18px; background: #fff7e9; font-size: 12px; }
+.khokha-studio button:disabled { opacity: .4; cursor: default; }
+.khokha-studio__footer { max-width: 1224px; margin: auto; padding: 20px 0 28px; border-top: 1px solid var(--studio-rule); display: flex; gap: 20px; align-items: center; justify-content: space-between; color: #8b7767; font-size: 10px; line-height: 1.7; }
+.khokha-studio__footer p span { display: block; opacity: .7; }
+.khokha-studio__footer a { display: flex; align-items: center; gap: 7px; color: #71503a; flex-shrink: 0; }
+@media (min-width: 1450px) { .khokha-studio__layout { padding-top: 50px; } .khokha-studio__stage { min-height: 700px; } }
+@media (max-width: 1000px) { .khokha-studio__layout { gap: 28px; } .khokha-studio__footer { margin-inline: 5%; } }
+@media (max-width: 760px) { .khokha-studio__header { height: 68px; } .khokha-studio__header > span { display: none; } .khokha-studio__layout { display: flex; flex-direction: column; gap: 22px; padding-top: 20px; } .khokha-studio__stage { order: -1; width: 100%; min-height: 500px; border-radius: 110px 110px 20px 20px; } .khokha-studio__viewport, .khokha-studio__reference { min-height: 380px; } .khokha-studio__intro { width: 100%; } .khokha-studio h1 { font-size: 54px; } .khokha-studio h1 br { display: none; } .khokha-studio__footer { align-items: start; font-size: 9px; } }
+@media (prefers-reduced-motion: reduce) { .khokha-studio * { transition: none !important; } }

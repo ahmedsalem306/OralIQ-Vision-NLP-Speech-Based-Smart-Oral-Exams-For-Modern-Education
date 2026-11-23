@@ -1,14 +1,20 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 
 import { AlertCircle, Camera, Eye, Lightbulb, Mic, PhoneOff, ScanFace, Square, Volume2, Wifi } from "lucide-react";
 
+import { PeachVideo, availableClip, type PeachCue } from "../components/exam/PeachVideo";
+import { ExamMicrophone, type CaptureMode, type Intent } from "../lib/examMicrophone";
+import { AnswerGate } from "../lib/answerGate";
+import { GazeHold } from "../lib/gazeHold";
 import Logo, { LogoMark } from "../components/Logo";
 
 import LanguageToggle, { ThemeToggle } from "../components/LanguageToggle";
 
 import VoiceEnrollmentModal from "../components/VoiceEnrollmentModal";
+import { ExamPrivacyNotice } from "../components/ExamPrivacyNotice";
+import { EyeVisibilityMonitor } from "../components/exam/EyeVisibilityMonitor";
 
 import { PageLoader } from "../components/PageLoader";
 
@@ -48,7 +54,7 @@ import api from "../lib/api";
 
 import { useI18n } from "../i18n";
 
-import { aggregateFaceScores, buildFaceVerifyForm } from "../lib/faceBiometrics";
+import { buildFaceVerifyForm } from "../lib/faceBiometrics";
 
 
 
@@ -56,7 +62,7 @@ import { aggregateFaceScores, buildFaceVerifyForm } from "../lib/faceBiometrics"
 
 
 
-type Phase = "loading" | "voice_required" | "info" | "preview" | "recording" | "processing" | "done" | "failed";
+type Phase = "loading" | "voice_required" | "accommodation_required" | "info" | "preview" | "recording" | "processing" | "done" | "failed";
 
 
 
@@ -100,11 +106,48 @@ interface ExamResult {
 
     speech_score: number;
 
-    facial_score: number;
+    facial_score: number | null;
 
     overall_score: number;
 
 }
+
+
+
+type GradingStatus = "queued" | "processing" | "completed" | "failed";
+
+/** Where the grading of the answer just sent stands (graded by a worker, not by the submit request). */
+interface GradingInfo {
+    submissionId: number;
+    status: GradingStatus;
+    queueAhead: number | null;
+    attempts: number;
+    unreachable: boolean;
+}
+
+/** The answer waiting for its grade, remembered so a reload or a dropped connection can pick it up again. */
+const PENDING_GRADING_KEY = "oraliq.pendingGrading";
+
+interface PendingGrading {
+    endedExam?: boolean;
+    examToken: string;
+    questionId: number;
+    submissionId: number;
+    submissionKey: string;
+}
+
+const readPendingGrading = (): PendingGrading | null => {
+    try { return JSON.parse(localStorage.getItem(PENDING_GRADING_KEY) || "null"); } catch { return null; }
+};
+
+const resultOf = (d: any): ExamResult => ({
+    transcript: d.transcript || "",
+    nlp_score: d.nlp_score ?? 0,
+    speech_score: d.speech_score ?? 0,
+    // null = integrity not measured by the server: shown as "—", never as 100.
+    facial_score: d.facial_score ?? null,
+    overall_score: d.overall_score ?? 0,
+});
 
 
 
@@ -113,12 +156,21 @@ interface ExamResult {
 
 
 export default function ExamRoom() {
+    const location = useLocation();
+    const [legacyToken] = useState(() => localStorage.getItem("pendingExamToken") || readPendingGrading()?.examToken || "");
+    const token = new URLSearchParams(location.search).get("token") || legacyToken;
+    return <ExamRoomSession key={token} examToken={token} />;
+}
+
+function ExamRoomSession({ examToken }: { examToken: string }) {
 
     const { t, l, lang } = useI18n();
 
     const navigate = useNavigate();
 
-    const examToken = localStorage.getItem("pendingExamToken") || "";
+    // The invite token is cleared once the last answer is in; an answer still being graded keeps
+    // its own copy so a reload can return to it.
+
 
 
 
@@ -127,6 +179,7 @@ export default function ExamRoom() {
     const [phase, setPhase] = useState<Phase>("loading");
 
     const [guideAccepted, setGuideAccepted] = useState(false);
+    const [admissionBlock, setAdmissionBlock] = useState<{ attempts_used: number; max_attempts: number; submission_id?: number; question_id?: number; reason: string } | null>(null);
 
     const [question, setQuestion] = useState<ExamQuestion | null>(null);
 
@@ -150,6 +203,13 @@ export default function ExamRoom() {
 
     const [result, setResult] = useState<ExamResult | null>(null);
 
+    const [grading, setGrading] = useState<GradingInfo | null>(null);
+
+    // The last recording, kept so a failed upload can be sent again under the same submission key.
+    const lastBlobRef = useRef<Blob | null>(null);
+
+    const [canResend, setCanResend] = useState(false);
+
 
 
     const [stream, setStream] = useState<MediaStream | null>(null);
@@ -163,10 +223,119 @@ export default function ExamRoom() {
     const canvasRef = useRef<HTMLCanvasElement>(null);
 
     const recorderRef = useRef<MediaRecorder | null>(null);
+    const admissionPendingRef = useRef(false);
+    const [admittingExam, setAdmittingExam] = useState(false);
 
+    const mic = useRef<ExamMicrophone | null>(null);
+    const finishAll = useRef(false);
+    const stopping = useRef(false);
+    const finishVoice = useRef<() => void>(() => {});
+    const startVoice = useRef<() => void>(() => {});
+    const commandHandler = useRef<(intent: Intent, sourceMode: CaptureMode) => void>(() => {});
+    const answerGate = useRef(new AnswerGate());
+    const sittingIdRef = useRef(0);
+    const warnedDirection = useRef("");
+    const microphoneOpening = useRef<Promise<void> | null>(null);
+    const [cue, setCue] = useState<PeachCue>({ clip: "welcome", serial: 0 });
+    const mode = useRef<"answer" | "side" | "avatar">("answer");
+    const [paused, setPaused] = useState(false);
+    const [voiceHint, setVoiceHint] = useState("");
+    const camera = useRef({ centered: false, since: 0, warned: 0, last: 0 });
+    const playCue = (clip: string) => setCue(old => ({ clip, serial: old.serial + 1 }));
+    function setCapture(next: "answer" | "side" | "avatar") {
+        if (next === "answer" && answerGate.current.blocked) return;
+        mode.current = next;
+        mic.current?.setMode(next);
+        const rec = recorderRef.current;
+        if (next === "answer" && rec?.state === "paused") rec.resume();
+        if (next !== "answer" && rec?.state === "recording") rec.pause();
+        setPaused(next !== "answer");
+    }
+    function warn(direction: string) {
+        const state = camera.current;
+        if (stopping.current || mode.current === "avatar" || warnedDirection.current === direction || performance.now() - state.last < 2500) return;
+        warnedDirection.current = direction;
+        answerGate.current.hold();
+        state.warned++;
+        state.last = performance.now();
+        setCapture("avatar");
+        playCue(availableClip(state.warned === 1 ? "attention_warning" : "attention_warning_repeat", "attention_warning"));
+    }
+    function front() {
+        if (stopping.current || mode.current !== "side") return;
+        if (!answerGate.current.resume(true, false)) return;
+        setCapture("answer");
+        playCue("listening");
+    }
+    function voiceCommand(intent: Intent, sourceMode: CaptureMode) {
+        if (phaseRef.current === "preview") {
+            if (intent === "ready") startVoice.current();
+            if (intent === "call") { setCapture("side"); playCue("waiting"); setVoiceHint(l("قول «جاهز» لبدء الامتحان. لو فيه رسالة خطأ، لازم تتحل الأول.", "Say ready to start. Any admission error must be resolved first.")); }
+            return;
+        }
+        if (stopping.current || phaseRef.current !== "recording") return;
+        // Ignore responses to an older turn that arrive while a newer clip plays.
+        if (mode.current === "avatar" && sourceMode !== "answer") return;
+        if (intent === "finish") { finishVoice.current(); return; }
+        if (intent === "answer") return;
+        if (intent === "ready" && mode.current === "answer") return;
+        if (intent === "resume") {
+            if (sourceMode === "answer" || !answerGate.current.blocked) return;
+            answerGate.current.requestResume();
+        } else {
+            answerGate.current.hold();
+        }
+        setCapture("avatar");
+        const variant = intent === "resume" || intent === "ready" || intent === "call" ? "resume_answer_alt"
+            : { denial: "reply_denial", camera: "reply_camera", promise: "reply_promise", ack: "resume_answer_alt" }[intent];
+        playCue(availableClip(variant, "resume_answer"));
+    }
+    function clipEnded() {
+        if (phaseRef.current === "preview") { setCapture("side"); playCue("waiting"); return; }
+        if (phaseRef.current !== "recording" || stopping.current || mode.current !== "avatar") return;
+        setCapture("side");
+        playCue("awaiting_acknowledgment");
+        front();
+    }
+    commandHandler.current = voiceCommand;
+    async function prepareMicrophone(source: MediaStream) {
+        if (mic.current?.ready) return;
+        mic.current?.dispose();
+        mic.current = null;
+        if (microphoneOpening.current) return microphoneOpening.current;
+        const opening = (async () => {
+            const capture = new ExamMicrophone(async (audio, captureMode) => {
+                const form = new FormData();
+                form.append("audio", audio, "turn.wav");
+                form.append("mode", captureMode);
+                const route = sittingIdRef.current
+                    ? `/exams/sittings/${sittingIdRef.current}/dialogue`
+                    : `/exams/preview-dialogue/${encodeURIComponent(examToken)}`;
+                const pauseEpoch = answerGate.current.epoch;
+                const { data } = await api.post(route, form, { timeout: 12000 });
+                if (data.intent === "resume" && pauseEpoch !== answerGate.current.epoch) return "answer";
+                return data.intent;
+            }, (intent, sourceMode) => commandHandler.current(intent, sourceMode), () => setVoiceHint(l("خوخة ما سمعتش بوضوح. كرّر الجملة بعد ما تخلص كلامها؛ لو الإجابة متوقفة قول «عاوز أكمل السؤال».", "Repeat after Khokha finishes speaking. If paused, say I want to continue the question.")));
+            capture.setMode("avatar");
+            try { await capture.open(source); mic.current = capture; }
+            catch {
+                capture.dispose();
+                setVoiceHint(l("تعذّر تشغيل ميكروفون خوخة. مش هنبدأ الامتحان قبل ما يشتغل؛ اضغط البداية لإعادة المحاولة.", "Khokha microphone is unavailable. The exam will not start until it works; press Start to retry."));
+            }
+        })();
+        microphoneOpening.current = opening;
+        await opening;
+        microphoneOpening.current = null;
+    }
     const chunksRef = useRef<Blob[]>([]);
 
     const startedAtRef = useRef("");
+
+    // The server-timed sitting (access-check): when it ends, in this device's clock. A reload gets
+    // the same deadline back from the server, so the time left never resets.
+    const sessionDeadlineRef = useRef<number | null>(null);
+    const sessionSecondsLeft = () =>
+        sessionDeadlineRef.current == null ? Infinity : Math.max(0, Math.floor((sessionDeadlineRef.current - Date.now()) / 1000));
 
     // One id per recording, sent with every attempt to submit it. Grading can outlast the request
 
@@ -203,6 +372,7 @@ export default function ExamRoom() {
     const faceScoresRef = useRef<number[]>([]);
 
     const hasServerFaceRef = useRef(false);
+    const [coveredFace,setCoveredFace] = useState(false);
 
 
 
@@ -274,7 +444,7 @@ export default function ExamRoom() {
 
             // Hard reload so state resets cleanly
 
-            window.location.assign("/exam/start");
+            window.location.assign(`/exam/start?token=${encodeURIComponent(next.exam_token)}`);
 
         } catch {
 
@@ -283,6 +453,55 @@ export default function ExamRoom() {
         }
 
     }, [examToken, navigate]);
+
+
+
+    // ── Grading status of the answer just sent ───────────────────────────────
+    const applyGradingStatus = (d: any) => {
+        const status = (d?.grading_status || "queued") as GradingStatus;
+        setGrading({
+            submissionId: d.id,
+            status,
+            queueAhead: d.queue_ahead ?? null,
+            attempts: d.attempts ?? 0,
+            unreachable: false,
+        });
+        // Shown only when the server released it (immediate exam, or results published). Otherwise
+        // the server sends no grade at all, and the screen says it is waiting for the lecturer.
+        setResult(status === "completed" && d?.result_visible === true ? resultOf(d) : null);
+    };
+
+    const forgetPendingGrading = () => localStorage.removeItem(PENDING_GRADING_KEY);
+
+    // Poll until the worker has finished (or given up on) this answer. A failed poll is not an
+    // error for the student: the answer is already stored, so keep asking, a little slower.
+    const gradingSubmissionId = grading?.submissionId;
+    const gradingStatus = grading?.status;
+    const gradingUnreachable = grading?.unreachable;
+    const [pollTick, setPollTick] = useState(0);
+    const [sessionLost, setSessionLost] = useState(false);
+    useEffect(() => {
+        if (phase !== "done" || !gradingSubmissionId || sessionLost) return;
+        if (gradingStatus === "completed" || gradingStatus === "failed") return;
+        let cancelled = false;
+        const id = setTimeout(async () => {
+            try {
+                const { data } = await api.get(`/exams/submissions/${gradingSubmissionId}/grading`);
+                if (!cancelled) applyGradingStatus(data);
+            } catch (e: any) {
+                if (cancelled) return;
+                const st = e?.response?.status;
+                if (st === 401 || st === 403) {
+                    // The answer is stored; only following its grade here needs a new sign-in.
+                    setSessionLost(true);
+                    return;
+                }
+                setGrading((g) => g && { ...g, unreachable: true });
+            }
+            if (!cancelled) setPollTick((n) => n + 1);
+        }, gradingUnreachable ? 6000 : 3000);
+        return () => { cancelled = true; clearTimeout(id); };
+    }, [phase, gradingSubmissionId, gradingStatus, gradingUnreachable, pollTick, sessionLost]);
 
 
 
@@ -298,7 +517,7 @@ export default function ExamRoom() {
 
         }
 
-    }, [stream]);
+    }, [stream, phase]);
 
 
 
@@ -307,8 +526,10 @@ export default function ExamRoom() {
     useEffect(() => {
 
         const token = localStorage.getItem("token");
+        const returnUrl = `/exam/start?token=${encodeURIComponent(examToken)}`;
+        if (examToken) localStorage.setItem("pendingExamToken", examToken);
 
-        if (!token) { navigate("/login"); return; }
+        if (!token) { navigate(`/login?redirect=${encodeURIComponent(returnUrl)}`); return; }
 
 
 
@@ -335,6 +556,9 @@ export default function ExamRoom() {
                 const res = await api.get("/users/me");
 
                 setStudentName(res.data.full_name || "");
+                if (res.data.role === "student" && examToken) {
+                    await api.post(`/exams/invitations/${encodeURIComponent(examToken)}/accept`);
+                }
 
 
 
@@ -367,7 +591,16 @@ export default function ExamRoom() {
                             setPhase("voice_required");
                             return;
                         }
-                        hasServerFaceRef.current = !!vr.data.has_faceprint;
+                        const covered = vr.data.identity_mode === "covered";
+                        setCoveredFace(covered);
+                        hasServerFaceRef.current = !covered && !!vr.data.has_faceprint;
+                        if (covered && examToken) {
+                            const approval = await api.post(`/accommodations/requests/${encodeURIComponent(examToken)}`);
+                            if (approval.data.status !== "approved") {
+                                setPhase("accommodation_required");
+                                return;
+                            }
+                        }
                     } catch {
                         setPhase("voice_required");
                         return;
@@ -388,6 +621,8 @@ export default function ExamRoom() {
 
 
 
+                let loaded: ExamQuestion[] = [];
+
                 try {
 
                     const { data: groupData } = await api.get(`/questions/by-group/${examToken}`).catch(() => ({ data: null }));
@@ -395,6 +630,8 @@ export default function ExamRoom() {
                     if (groupData && Array.isArray(groupData) && groupData.length > 0) {
 
                         const built = groupData.map(buildQ);
+
+                        loaded = built;
 
                         setAllQuestions(built);
 
@@ -407,6 +644,8 @@ export default function ExamRoom() {
                         const { data } = await api.get(`/questions/by-token/${examToken}`);
 
                         const built = buildQ(data);
+
+                        loaded = [built];
 
                         setAllQuestions([built]);
 
@@ -422,29 +661,36 @@ export default function ExamRoom() {
 
                 }
 
-
-
-                // Lecturer's plan student limit: tell the student BEFORE they record (HTTP 402).
-
-                try {
-
-                    await api.get(`/exams/access-check/${examToken}`);
-
-                } catch (accessErr: any) {
-
-                    if (accessErr?.response?.status === 402) {
-
-                        setErrorMsg(getApiErrorMessage(accessErr));
-
-                        setAllQuestions([]);
-
-                        setQuestion(null);
-
+                // Back after a reload or a dropped connection while an answer was being graded:
+                // show that answer's grading again instead of starting the exam over.
+                const pending = readPendingGrading();
+                if (pending && pending.examToken === examToken) {
+                    const idx = loaded.findIndex((q) => q.id === pending.questionId);
+                    try {
+                        const { data } = await api.get(`/exams/submissions/${pending.submissionId}/grading`);
+                        if (idx >= 0) {
+                            finishAll.current = !!pending.endedExam;
+                            submissionKeyRef.current = pending.submissionKey;
+                            setCurrentQIndex(idx);
+                            setQuestion(loaded[idx]);
+                            applyGradingStatus(data);
+                            setPhase("done");
+                            return;
+                        }
+                    } catch (e: any) {
+                        if (e?.response?.status === 404) localStorage.removeItem(PENDING_GRADING_KEY);
                     }
-
                 }
 
 
+
+                if (loaded.length && isStudent) {
+                    const { data } = await api.get(`/exams/eligibility/${encodeURIComponent(examToken)}`);
+                    if (!data.allowed) setAdmissionBlock(data);
+                }
+
+                // Viewing instructions or camera preview never starts the paid,
+                // two-minute sitting. Admission happens on Start answering.
 
                 setPhase("info");
 
@@ -456,7 +702,7 @@ export default function ExamRoom() {
 
                     localStorage.removeItem("token");
 
-                    navigate("/login", { replace: true });
+                    navigate(`/login?redirect=${encodeURIComponent(returnUrl)}`, { replace: true });
 
                     return;
 
@@ -562,7 +808,8 @@ export default function ExamRoom() {
 
 
 
-    useEffect(() => { if (question) setTimeLeft(question.timeLimit); }, [question]);
+    // A question's own time, but never past the end of the server-timed sitting.
+    useEffect(() => { if (question) setTimeLeft(Math.min(question.timeLimit, sessionSecondsLeft())); }, [question]);
 
 
 
@@ -636,9 +883,9 @@ export default function ExamRoom() {
 
         const bufPH: number[] = [], bufPV: number[] = [], bufEyeV: number[] = [];
 
-        const gazeCenter = { samples: 0, h: 0.5, v: 0.5, eyeV: 0 };
+        const gazeCenter = { samples: 0, h: 0.5, v: 0.5, eyeV: 0, pitch: 1 };
 
-        let downHold = 0;
+        const gazeHold = new GazeHold();
 
         let noFaceHold = 0;
 
@@ -758,6 +1005,7 @@ export default function ExamRoom() {
 
             if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
 
+                camera.current.centered = false; camera.current.since = 0; gazeHold.reset();
                 noFaceHold += dt;
 
                 if (isRecording && noFaceHold >= 0.8) accumulateDistraction("no_face", dt);
@@ -796,7 +1044,7 @@ export default function ExamRoom() {
 
             const liris = lm[468], riris = lm[473];
 
-            if (!liris || !riris) return;
+            if (!liris || !riris) { gazeHold.reset(); return; }
 
 
 
@@ -901,6 +1149,8 @@ export default function ExamRoom() {
             // Very short neutral calibration (~8 processed frames, typically <0.5s).
 
             if (gazeCenter.samples < 8) {
+                if (eyesClosed || !Number.isFinite(hV)) return;
+                gazeCenter.pitch = (gazeCenter.pitch * gazeCenter.samples + hV) / (gazeCenter.samples + 1);
 
                 gazeCenter.h = ((gazeCenter.h * gazeCenter.samples) + pH) / (gazeCenter.samples + 1);
 
@@ -926,48 +1176,27 @@ export default function ExamRoom() {
 
                 const lookRight = (!eyesClosed && relH < -0.11) || hH > 0.70;
 
-                const lookUp = !eyesClosed && (relEyeV < -0.025 || relV < -0.07 || hV < 0.38);
+                const lookUp = !eyesClosed && (relEyeV < -0.025 || relV < -0.07 || hV < gazeCenter.pitch - 0.45);
 
-                const lookDown = !eyesClosed && (relEyeV > 0.035 || relV > 0.09 || hV > 2.35);
-
-
-
-                if (lookLeft) accumulateDistraction("gaze_left", dt);
-
-                else if (lookRight) accumulateDistraction("gaze_right", dt);
+                const lookDown = !eyesClosed && (relEyeV > 0.035 || relV > 0.09 || hV > gazeCenter.pitch + 0.65);
 
 
 
-                if (eyesClosed) {
-
-                    // Natural blink: ignore this frame completely.
-
-                    downHold = 0;
-
-                } else if (lookUp) {
-
-                    downHold = 0;
-
-                    accumulateDistraction("gaze_up", dt);
-
-                } else if (lookDown) {
-
-                    // Down is delayed because the question/submit button are below
-
-                    // the camera on phones. A quick read/tap is not suspicious.
-
-                    downHold += dt;
-
-                    if (downHold >= 1.2) accumulateDistraction("gaze_down", dt);
-
-                } else {
-
-                    downHold = 0;
-
+                const detected = lookLeft ? "gaze_left" : lookRight ? "gaze_right" : eyesClosed ? "" : lookUp ? "gaze_up" : lookDown ? "gaze_down" : "";
+                const gaze = camera.current;
+                if (detected || eyesClosed) { gaze.centered = false; gaze.since = 0; }
+                else {
+                    if (!gaze.since) gaze.since = now;
+                    gaze.centered = now - gaze.since >= 450;
+                    if (gaze.centered) warnedDirection.current = "";
+                    front();
                 }
-
-
-
+                // Ignore quick glances; record the whole interval only after it qualifies.
+                const qualifiedSeconds = gazeHold.update(detected, now, dt);
+                if (detected && qualifiedSeconds > 0) {
+                    accumulateDistraction(detected, qualifiedSeconds);
+                    warn(detected);
+                }
                 // Slowly absorb tiny phone-angle drift only while clearly centered.
 
                 if (!lookLeft && !lookRight && !lookUp && !lookDown) {
@@ -1160,7 +1389,7 @@ export default function ExamRoom() {
 
     useEffect(() => {
 
-        if (stream) {
+        if (stream && !coveredFace) {
 
             initFaceMesh();
 
@@ -1174,7 +1403,7 @@ export default function ExamRoom() {
 
         canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
 
-    }, [stream]);
+    }, [stream, coveredFace]);
 
 
 
@@ -1206,7 +1435,7 @@ export default function ExamRoom() {
 
             try {
 
-                const fd = await buildFaceVerifyForm(video);
+                const fd = await buildFaceVerifyForm(video, examToken);
 
                 const { data } = await api.post("/face/verify", fd, {
 
@@ -1264,7 +1493,7 @@ export default function ExamRoom() {
 
     const startExam = useCallback(async () => {
 
-        if (!checkDetails(detailsRef.current)) return;
+        if (admissionBlock || !checkDetails(detailsRef.current)) return;
 
         if (!question) { setErrorMsg(t("exam.noQuestion")); return; }
 
@@ -1350,6 +1579,11 @@ export default function ExamRoom() {
 
         }
 
+        sittingIdRef.current = 0;
+        await prepareMicrophone(s);
+        stopping.current = false;
+        setCapture("avatar");
+        playCue("welcome");
         setPhase("preview");
 
         phaseRef.current = "preview";
@@ -1364,15 +1598,56 @@ export default function ExamRoom() {
 
         lastAlertTimeRef.current = 0;
 
-    }, [studentName, studentId, question, checkDetails]);
+    }, [studentName, studentId, question, checkDetails, admissionBlock]);
 
 
 
     // ── START RECORDING: preview → recording ─────────────────────────────────
 
-    const startRecording = useCallback(() => {
+    const startRecording = useCallback(async () => {
 
-        if (!stream) return;
+        if (!stream || !examToken || admissionPendingRef.current || phaseRef.current !== "preview") return;
+        if (!mic.current?.ready) await prepareMicrophone(stream);
+        if (!mic.current?.ready) {
+            setErrorMsg(l("الميكروفون مش جاهز لتفاعل خوخة. اتأكد من إذن الميكروفون وجرب البداية تاني؛ المحاولة لسه ما بدأتش.", "The microphone is not ready. Check microphone permission and retry; no attempt has started."));
+            return;
+        }
+        if (admissionPendingRef.current || phaseRef.current !== "preview") return;
+        let sittingId = 0;
+        admissionPendingRef.current = true;
+        setAdmittingExam(true);
+        try {
+            const { data } = await api.get(`/exams/access-check/${examToken}`);
+            const session = data?.session;
+            if (!session) throw new Error("Missing exam session");
+            sittingId = session.id;
+            sessionDeadlineRef.current = Date.now() + Math.max(0, session.remaining_seconds) * 1000;
+            const answered: number[] = session.answered_question_ids || [];
+            const next = allQuestions.findIndex((q) => !answered.includes(q.id));
+            if (next >= 0 && next !== currentQIndex) {
+                sittingId = 0;
+                setCurrentQIndex(next);
+                setQuestion(allQuestions[next]);
+                setTimeLeft(Math.min(allQuestions[next].timeLimit, sessionSecondsLeft()));
+                return;
+            }
+        } catch (error) {
+            const message = getApiErrorMessage(error, l("تعذّر بدء الامتحان. حاول بعد قليل.", "Unable to start the exam. Retry shortly."));
+            setErrorMsg(message);
+            setVoiceHint(message);
+            setCapture("side");
+            playCue("waiting");
+            return;
+        } finally {
+            if (!sittingId) { admissionPendingRef.current = false; setAdmittingExam(false); }
+        }
+
+        if (sessionSecondsLeft() <= 0) {
+            admissionPendingRef.current = false; setAdmittingExam(false);
+            // The server would refuse the answer: say so now instead of after a recording.
+            setErrorMsg(l("وقت الامتحان خلص.", "The exam time is over."));
+            return;
+        }
 
         setErrorMsg("");
 
@@ -1382,20 +1657,23 @@ export default function ExamRoom() {
 
 
 
-        const audioOnly = new MediaStream(stream.getAudioTracks());
-
-        const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-
-            ? "audio/webm;codecs=opus" : "audio/webm";
-
-        const rec = new MediaRecorder(audioOnly, { mimeType: mime });
-
-        rec.ondataavailable = e => { if (e.data.size > 0) chunksRef.current.push(e.data); };
-
-        rec.start(100);
-
-        recorderRef.current = rec;
-
+        stopping.current = false;
+        finishAll.current = false;
+        camera.current = { centered: false, since: 0, warned: 0, last: 0 };
+        setVoiceHint("");
+        sittingIdRef.current = sittingId;
+        warnedDirection.current = "";
+        answerGate.current.start();
+        if (mic.current) mic.current.beginAnswer();
+        else {
+            const rec = new MediaRecorder(new MediaStream(stream.getAudioTracks()));
+            rec.ondataavailable = e => { if (e.data.size) chunksRef.current.push(e.data); };
+            rec.start(100);
+            recorderRef.current = rec;
+            setVoiceHint(l("التحكم بالصوت غير متاح. استخدم الأزرار.", "Khokha microphone is unavailable. The exam will not start until it works; press Start to retry."));
+        }
+        setCapture("answer");
+        playCue("listening");
         // Fresh timers — preview wait must not count as gaze/violation time
 
         antiCheatAlertsRef.current = {};
@@ -1408,35 +1686,47 @@ export default function ExamRoom() {
 
         lastAlertTypeRef.current = "";
 
+        // Time spent reading counts on the server clock: the recording gets what is left of both.
+        setTimeLeft((p) => Math.min(p, sessionSecondsLeft()));
+
         setPhase("recording");
 
         phaseRef.current = "recording";
+        admissionPendingRef.current = false; setAdmittingExam(false);
 
-    }, [stream]);
+    }, [stream, examToken, allQuestions, currentQIndex, l]);
 
 
+
+    startVoice.current = () => { void startRecording(); };
 
     // ── STOP + SUBMIT ─────────────────────────────────────────────────────────
 
-    const stopAndSubmit = useCallback(() => {
-
+    const stopAndSubmit = async (endExam = false) => {
+        if (phaseRef.current !== "recording" || stopping.current) return;
+        const finalVideo = videoRef.current;
+        stopping.current = true;
+        finishAll.current = endExam;
+        setPhase("processing");
+        phaseRef.current = "processing";
         const rec = recorderRef.current;
-
-        if (!rec || rec.state !== "recording") return;
-
-
-
-        rec.onstop = async () => {
-
+        const capture = mic.current;
+        mic.current = null;
+        recorderRef.current = null;
+        const blob = capture ? await capture.finish() : await new Promise<Blob>(resolve => {
+            if (!rec || rec.state === "inactive") { resolve(new Blob()); return; }
+            rec.onstop = () => resolve(new Blob(chunksRef.current, { type: rec.mimeType }));
+            rec.stop();
+        });
             // Guarantee at least one Face ID reading before releasing the camera.
 
-            const video = videoRef.current;
+            const video = finalVideo;
 
             if (hasServerFaceRef.current && video && video.readyState >= 2) {
 
                 try {
 
-                    const fd = await buildFaceVerifyForm(video);
+                    const fd = await buildFaceVerifyForm(video, examToken);
 
                     const { data } = await api.post("/face/verify", fd, {
 
@@ -1470,39 +1760,12 @@ export default function ExamRoom() {
 
 
 
-            const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-
-            if (blob.size < 500) {
-
-                setErrorMsg(l("التسجيل قصير شوية. اضغط «ابدأ الإجابة» واتكلم براحتك.", "That recording was a little short. Press Start answering and take your time."));
-
-                setPhase("preview");
-
-                return;
-
-            }
-
-            setPhase("processing");
-
-            submissionKeyRef.current = newSubmissionKey();
-
-            await submitToBackend(blob);
-
-        };
-
-        rec.stop();
-
-    }, [stream]);
-
-
-
-    const forceStop = useCallback(() => {
-
-        if (recorderRef.current?.state === "recording") stopAndSubmit();
-
-    }, [stopAndSubmit]);
-
-
+        submissionKeyRef.current = newSubmissionKey();
+        lastBlobRef.current = blob;
+        await submitToBackend(blob);
+    };
+    finishVoice.current = () => { void stopAndSubmit(true); };
+    const forceStop = () => { void stopAndSubmit(false); };
 
     // ── Submit to backend ─────────────────────────────────────────────────────
 
@@ -1550,17 +1813,12 @@ export default function ExamRoom() {
 
         fd.append("student_number", studentId);
 
-        fd.append("audio", blob, "answer.webm");
+        if (blob.size > 44) fd.append("audio", blob, blob.type.includes("wav") ? "answer.wav" : blob.type.includes("mp4") ? "answer.mp4" : "answer.webm");
+        if (finishAll.current) fd.append("finish_exam", "true");
 
         fd.append("anti_cheat_alerts", JSON.stringify(clampedAlerts));
 
-        if (faceScoresRef.current.length > 0) {
-
-            const aggregated = aggregateFaceScores(faceScoresRef.current);
-
-            fd.append("face_score", String(Math.round(aggregated * 10) / 10));
-
-        }
+        // No face_score: the server computes it from the face checks it recorded for this exam.
 
         fd.append("started_at", startedAtRef.current);
 
@@ -1570,39 +1828,39 @@ export default function ExamRoom() {
 
 
 
+        setCanResend(false);
+
         try {
 
+            // The server only stores the answer and queues it for grading, so this is an upload,
+            // not a wait for the grade; the long timeout is for slow connections.
             const res = await api.post("/exams/submit", fd, {
 
                 headers: { "Content-Type": "multipart/form-data" },
 
-                timeout: 300_000, // 5 minutes — Whisper + SBERT can be slow on first call
+                timeout: 300_000,
 
             });
 
             if (res.data?.id) {
 
-                setResult({
+                lastBlobRef.current = null;
 
-                    transcript: res.data.transcript || "",
+                localStorage.setItem(PENDING_GRADING_KEY, JSON.stringify({
+                    examToken,
+                    questionId: question.id,
+                    endedExam: finishAll.current,
+                    submissionId: res.data.id,
+                    submissionKey: submissionKeyRef.current,
+                } satisfies PendingGrading));
 
-                    nlp_score: res.data.nlp_score ?? 0,
-
-                    speech_score: res.data.speech_score ?? 0,
-
-                    facial_score: res.data.facial_score ?? 100,
-
-                    overall_score: res.data.overall_score ?? 0,
-
-                });
+                applyGradingStatus(res.data);
 
                 // Check if there are more questions in the group
 
                 const nextIdx = currentQIndex + 1;
 
-                if (nextIdx < allQuestions.length) {
-
-                    // Auto-advance to next question after showing result briefly
+                if (!finishAll.current && nextIdx < allQuestions.length) {
 
                     setPhase("done");
 
@@ -1646,6 +1904,10 @@ export default function ExamRoom() {
 
             setErrorMsg(msg);
 
+            // No answer, a timeout or a server-side error: the recording is still here, and resending
+            // it under the same key can never create a second answer (the server returns the first).
+            setCanResend(!!lastBlobRef.current && (!status || status >= 500 || status === 429));
+
             setPhase("failed");
 
         }
@@ -1653,6 +1915,8 @@ export default function ExamRoom() {
     };
 
 
+
+    useEffect(() => () => { mic.current?.dispose(); }, []);
 
     // ── Cleanup on unmount ────────────────────────────────────────────────────
 
@@ -1690,9 +1954,13 @@ export default function ExamRoom() {
 
         setQuestion(allQuestions[nextIdx]);
 
-        setTimeLeft(allQuestions[nextIdx].timeLimit);
+        setTimeLeft(Math.min(allQuestions[nextIdx].timeLimit, sessionSecondsLeft()));
 
         setResult(null);
+
+        setGrading(null);
+
+        forgetPendingGrading();
 
         setErrorMsg("");
 
@@ -1701,6 +1969,8 @@ export default function ExamRoom() {
         lastFrameTimeRef.current = performance.now();
 
         lastAlertTimeRef.current = 0;
+
+        let nextStream = stream;
 
         // Re-request camera if stream died
 
@@ -1716,6 +1986,8 @@ export default function ExamRoom() {
 
             }
 
+            nextStream = s;
+
             if (videoRef.current) {
 
                 videoRef.current.srcObject = s;
@@ -1726,6 +1998,11 @@ export default function ExamRoom() {
 
         } catch { /* camera may still be available from before */ }
 
+        sittingIdRef.current = 0;
+        stopping.current = false;
+        if (nextStream?.active) await prepareMicrophone(nextStream);
+        setCapture("side");
+        playCue("waiting");
         setPhase("preview");
 
         phaseRef.current = "preview";
@@ -1745,6 +2022,13 @@ export default function ExamRoom() {
     if (phase === "loading") return <PageLoader fullscreen />;
 
 
+
+    if (phase === "accommodation_required") return <Sheet><Panel className="p-6 sm:p-8">
+        <h1 className="text-xl font-bold">{l("بانتظار اعتماد المحاضر للهوية", "Waiting for lecturer identity approval")}</h1>
+        <p className="mt-3">{l("تم إرسال طلب وضع النقاب لهذا الامتحان. تواصلي مع المحاضر للتحقق المناسب، ثم تحققي من حالة الطلب. لا يلزم كشف الوجه أمام الكاميرا.","Your covered-face request was sent for this exam. Contact your lecturer for appropriate verification, then check the request status. Uncovering on camera is not required.")}</p>
+        <Button className="mt-5" onClick={()=>window.location.reload()}>{l("تحقق من الموافقة", "Check approval")}</Button>
+        <Button variant="ghost" className="ms-3" onClick={()=>navigate("/dashboard")}>{l("العودة", "Back")}</Button>
+    </Panel></Sheet>;
 
     if (phase === "voice_required") return (
 
@@ -1802,6 +2086,8 @@ export default function ExamRoom() {
 
                 <h1 className="text-2xl font-bold">{l("قبل ما تبدأ", "Before you start")}</h1>
 
+                <div className="mt-5"><ExamPrivacyNotice compact /></div>
+
                 {question ? (
 
                     <p className="mt-2 text-ink-2">
@@ -1823,6 +2109,25 @@ export default function ExamRoom() {
 
 
                 {errorMsg && <Alert tone="error" className="mt-5">{errorMsg}</Alert>}
+                {admissionBlock && <Alert className="mt-5">
+                    <p>{admissionBlock.reason === "account_quota_exhausted"
+                        ? l("رصيد محاولات الطلاب في حساب المحاضر انتهى. الامتحان ما بدأش، ومفيش محاولة اتخصمت منك.", "Your lecturer's student-attempt allowance is exhausted. The exam has not started and no attempt was charged.")
+                        : admissionBlock.submission_id
+                            ? l("إجابتك اتسلّمت بالفعل في المحاولة السابقة.", "Your answer was already submitted in the previous attempt.")
+                            : l("المحاولات المتاحة للامتحان ده خلصت.", "No attempts remain for this exam.")}</p>
+                    {admissionBlock.reason !== "account_quota_exhausted" && <p className="mt-2">{l(`المحاولات المستخدمة ${admissionBlock.attempts_used} من ${admissionBlock.max_attempts}. تجربة جديدة محتاجة محاولة إضافية من الدكتور.`, `Attempts used: ${admissionBlock.attempts_used} of ${admissionBlock.max_attempts}. Ask your lecturer for an additional attempt.`)}</p>}
+                    {admissionBlock.submission_id && <Button variant="secondary" className="mt-3" onClick={async () => {
+                        try {
+                            const { data } = await api.get(`/exams/submissions/${admissionBlock.submission_id}/grading`);
+                            const index = allQuestions.findIndex(q => q.id === admissionBlock.question_id);
+                            if (index >= 0) { setCurrentQIndex(index); setQuestion(allQuestions[index]); }
+                            finishAll.current = true;
+                            applyGradingStatus(data);
+                            setPhase("done");
+                        } catch (error) { setErrorMsg(getApiErrorMessage(error, l("تعذر عرض الإجابة. حاول مرة تانية.", "Unable to show the answer. Try again."))); }
+                    }}>{l("عرض حالة إجابتي", "View my answer status")}</Button>}
+                </Alert>}
+
 
 
 
@@ -1888,7 +2193,7 @@ export default function ExamRoom() {
 
                         <Camera className="size-3.5 shrink-0" aria-hidden />
 
-                        {l("هنطلب إذن الكاميرا والميكروفون. السؤال بيظهر لما تضغط «ابدأ الإجابة»، والوقت بيبدأ ساعتها.", "We'll ask for camera and microphone access. The question appears when you press Start answering — the timer starts then.")}
+                        {l("هنطلب إذن الكاميرا والميكروفون. بعد دخول الغرفة قول «جاهز» أو اضغط «ابدأ الإجابة»؛ السؤال والوقت بيبدأوا ساعتها.", "We'll ask for camera and microphone access. The question appears when you press Start answering — the timer starts then.")}
 
                     </p>
 
@@ -1906,7 +2211,7 @@ export default function ExamRoom() {
 
                         />
 
-                        {l("قريت الإرشادات وجاهز أبدأ", "I've read the tips and I'm ready")}
+                        {l("قرأت الإرشادات وإشعار الخصوصية وأوافق على إرسال إجابتي الصوتية إلى خدمة التفريغ الصوتي لتحويلها إلى نص وفهم أوامر خوخة.", "I have read the instructions and privacy notice and agree to send my audio answer to the transcription service for transcription and Khokha voice controls.")}
 
                     </label>
 
@@ -1914,7 +2219,7 @@ export default function ExamRoom() {
 
 
 
-                <Button size="lg" className="mt-6 w-full" onClick={startExam} disabled={!question || !guideAccepted}>
+                <Button size="lg" className="mt-6 w-full" onClick={startExam} disabled={!question || !guideAccepted || !!admissionBlock}>
 
                     <Camera className="size-5" aria-hidden />{l("تشغيل الكاميرا", "Turn on camera")}
 
@@ -1948,19 +2253,19 @@ export default function ExamRoom() {
 
                 <LogoMark size={64} className="mx-auto animate-pulse" />
 
-                <h1 className="mt-6 text-2xl font-bold">{l("بنصحح إجابتك", "Grading your answer")}</h1>
+                <h1 className="mt-6 text-2xl font-bold">{l("بنسلّم إجابتك", "Sending your answer")}</h1>
 
-                <p className="mt-2 text-ink-2">{l("خليك في الصفحة دي. غالباً بياخد أقل من دقيقة.", "Stay on this page. It usually takes under a minute.")}</p>
+                <p className="mt-2 text-ink-2">{l("خليك في الصفحة دي لحد ما التسجيل يوصل. التصحيح بيكمل بعدها لوحده.", "Stay on this page until the recording arrives. Grading carries on by itself after that.")}</p>
 
                 <ol className="mx-auto mt-8 max-w-xs space-y-3 text-start text-sm text-ink-2">
 
                     {[
 
-                        l("تحويل صوتك لنص", "Turning your voice into text"),
+                        l("رفع التسجيل", "Uploading the recording"),
 
-                        l("مقارنة المعنى بالإجابة النموذجية", "Comparing meaning with the model answer"),
+                        l("حفظ إجابتك", "Saving your answer"),
 
-                        l("مراجعة الطلاقة والنزاهة", "Checking fluency and integrity"),
+                        l("إضافتها لطابور التصحيح", "Adding it to the grading queue"),
 
                     ].map((s, i) => (
 
@@ -2004,7 +2309,13 @@ export default function ExamRoom() {
 
                 {errorMsg && <p className="mt-4 rounded-[var(--radius-control)] bg-sheet-2 px-3 py-2 text-sm text-ink-3 [overflow-wrap:anywhere]">{errorMsg}</p>}
 
-                <Button size="lg" className="mt-6 w-full" onClick={() => navigate("/dashboard")}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
+                {canResend && lastBlobRef.current && (
+                    <Button size="lg" className="mt-6 w-full" onClick={() => { setPhase("processing"); submitToBackend(lastBlobRef.current!); }}>
+                        {l("ابعت نفس الإجابة تاني", "Send the same answer again")}
+                    </Button>
+                )}
+
+                <Button size="lg" variant={canResend ? "ghost" : undefined} className={cn(canResend ? "mt-2" : "mt-6", "w-full")} onClick={() => navigate("/dashboard")}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
 
             </Panel>
 
@@ -2016,7 +2327,7 @@ export default function ExamRoom() {
 
     if (phase === "done") {
 
-        const hasNext = currentQIndex + 1 < allQuestions.length;
+        const hasNext = !finishAll.current && currentQIndex + 1 < allQuestions.length;
 
         const g = studentGradeOf(result?.overall_score);
 
@@ -2036,9 +2347,51 @@ export default function ExamRoom() {
 
                     </p>
 
+                    {!hasNext && <PeachVideo cue={{clip:availableClip("exam_finished_alt", "exam_finished"),serial:0}} className="mx-auto h-24" />}
                     <DrawnCheck className="mx-auto mt-3 size-14 text-pass" />
 
                     <h1 className="mt-3 text-2xl font-bold">{l("إجابتك اتسلّمت", "Your answer is in")}</h1>
+
+                    {grading && grading.status === "completed" && !result && (
+                        <p className="mx-auto mt-5 max-w-sm rounded-xl border border-rule bg-sheet-2 px-4 py-3 text-ink-2" role="status">
+                            {l("تم تصحيح الإجابة، في انتظار نشر النتائج من المحاضر.", "Your answer has been graded; waiting for your lecturer to publish the results.")}
+                        </p>
+                    )}
+
+                    {grading && grading.status !== "completed" && (
+                        <div className="mx-auto mt-5 max-w-sm" role="status" aria-live="polite">
+                            {grading.status === "failed" ? (
+                                <Alert tone="warn">
+                                    {l("التصحيح الآلي ماكملش. إجابتك محفوظة، والمحاضر يقدر يعيد تصحيحها.", "Automatic grading didn't finish. Your answer is saved and your lecturer can have it graded again.")}
+                                </Alert>
+                            ) : (
+                                <>
+                                    <LogoMark size={40} className="mx-auto animate-pulse" />
+                                    <p className="mt-3 font-semibold">
+                                        {grading.status === "processing"
+                                            ? l("جاري تصحيح إجابتك", "Grading your answer")
+                                            : grading.attempts > 0
+                                                ? l("حصلت مشكلة مؤقتة في التصحيح، وهنعيد المحاولة لوحدنا", "Grading hit a temporary problem; it will be retried automatically")
+                                                : l("إجابتك في انتظار التصحيح", "Your answer is waiting to be graded")}
+                                    </p>
+                                    {grading.status === "queued" && grading.queueAhead != null && grading.queueAhead > 0 && (
+                                        <p className="mt-1 text-sm text-ink-2">
+                                            {l(`قبلك ${grading.queueAhead} إجابة في الطابور`, `${grading.queueAhead} answers ahead of yours`)}
+                                        </p>
+                                    )}
+                                    <p className="mt-2 text-sm text-ink-3">
+                                        {sessionLost
+                                            ? t("exam.sessionExpired")
+                                            : grading.unreachable
+                                                ? l("بنحاول نوصل للسيرفر... إجابتك محفوظة.", "Trying to reach the server... your answer is saved.")
+                                                : hasNext
+                                                    ? l("تقدر تكمل السؤال اللي بعده دلوقتي؛ النتيجة هتتحفظ لوحدها.", "You can move on to the next question now; the result is saved on its own.")
+                                                    : l("تقدر تستنى هنا أو تقفل الصفحة؛ النتيجة هتتحفظ لوحدها.", "You can wait here or close this page; the result is saved on its own.")}
+                                    </p>
+                                </>
+                            )}
+                        </div>
+                    )}
 
 
 
@@ -2072,7 +2425,7 @@ export default function ExamRoom() {
 
                                         <dt className="text-sm text-ink-2">{r.label}</dt>
 
-                                        <dd className="mt-1 font-display text-xl font-semibold tabular">{Math.round(r.value)}</dd>
+                                        <dd className="mt-1 font-display text-xl font-semibold tabular">{r.value == null ? "—" : Math.round(r.value)}</dd>
 
                                     </div>
 
@@ -2116,15 +2469,15 @@ export default function ExamRoom() {
 
                             <>
 
-                                <Button size="lg" onClick={goToNextExam}>{l("الامتحان التالي", "Next exam")}</Button>
+                                <Button size="lg" onClick={() => { forgetPendingGrading(); goToNextExam(); }}>{l("الامتحان التالي", "Next exam")}</Button>
 
-                                <Button variant="ghost" onClick={() => navigate("/dashboard")}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
+                                <Button variant="ghost" onClick={() => { forgetPendingGrading(); navigate("/dashboard"); }}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
 
                             </>
 
                         ) : (
 
-                            <Button size="lg" onClick={() => navigate("/dashboard")}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
+                            <Button size="lg" onClick={() => { forgetPendingGrading(); navigate("/dashboard"); }}>{l("الرجوع للوحة التحكم", "Back to dashboard")}</Button>
 
                         )}
 
@@ -2236,21 +2589,25 @@ export default function ExamRoom() {
 
 
 
-            <main className="mx-auto grid w-full max-w-6xl flex-1 content-start gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(320px,420px)] lg:gap-10 lg:py-10">
+            <main className="mx-auto grid w-full max-w-6xl flex-1 content-start gap-3 px-3 py-3 sm:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,400px)] lg:gap-10 lg:py-10">
+
+                {!recording && <div className="lg:col-span-2"><ExamPrivacyNotice compact /></div>}
 
                 {/* ── Camera ── */}
 
-                <section className="lg:order-2" aria-label={l("الكاميرا", "Camera")}>
+                <section className="grid grid-cols-2 items-center gap-2 lg:order-2 lg:self-start" aria-label={l("الكاميرا", "Camera")}>
+                    <PeachVideo cue={cue} ended={clipEnded} playing={() => { if (!stopping.current) setCapture("avatar"); }} unavailable={() => { setCapture("side"); setVoiceHint(l("المتصفح موقف صوت خوخة. اضغط «تشغيل صوت خوخة»؛ الكاميرا شغّالة وتسجيل الإجابة يفضل متوقف لحد ما تقول «عاوز أكمل السؤال».", "Tap Enable Khokha audio. Camera stays on. Answer recording stays paused until you explicitly ask to resume.")); front(); }} zoom={1.35} className="h-[clamp(180px,28dvh,260px)] w-full lg:h-72" />
+                    {coveredFace && <EyeVisibilityMonitor videoRef={videoRef} examToken={examToken || ""} active={recording} />}
 
                     <div className={cn(
 
-                        "relative mx-auto aspect-square w-full overflow-hidden rounded-[var(--radius-panel)] bg-black ring-2 transition-[max-width] duration-300",
+                        "relative mx-auto h-[clamp(180px,28dvh,260px)] w-full lg:h-72 overflow-hidden rounded-[var(--radius-panel)] bg-black ring-2 transition-[max-width] duration-300",
 
                         // On phones, shrink the camera while answering so the question fits on screen —
 
                         // scrolling down to read it would itself register as looking down.
 
-                        recording ? "max-w-[min(420px,55vw)] lg:max-w-[420px]" : "max-w-[420px]",
+                        "max-w-[420px]",
 
                         liveAlert ? "ring-warn" : "ring-rule",
 
@@ -2284,7 +2641,7 @@ export default function ExamRoom() {
 
                             <span className="absolute start-3 top-3 inline-flex items-center gap-1.5 rounded-full bg-mark px-2.5 py-1 text-xs font-bold text-white">
 
-                                <span className="size-1.5 rounded-full bg-white motion-safe:animate-pulse" />{l("تسجيل", "REC")}
+                                <span className="size-1.5 rounded-full bg-white motion-safe:animate-pulse" />{paused ? l("الإجابة متوقفة", "Answer paused") : l("تسجيل", "REC")}
 
                             </span>
 
@@ -2310,7 +2667,7 @@ export default function ExamRoom() {
 
                     </div>
 
-                    <p className="mx-auto mt-3 max-w-[420px] text-center text-sm text-ink-3">
+                    <p className="col-span-2 text-center text-xs text-ink-3">
 
                         {phase === "preview"
 
@@ -2352,7 +2709,7 @@ export default function ExamRoom() {
 
                         <div
 
-                            className="min-h-52 px-5 py-8 sm:px-7"
+                            className="max-h-[32dvh] overflow-auto px-4 py-3 sm:px-7"
 
                             // Ruled like an answer booklet; rule spacing = the heading's 3rem line height
 
@@ -2360,7 +2717,7 @@ export default function ExamRoom() {
 
                         >
 
-                            {recording && question ? (
+                            {recording && paused ? <p role="status">{l("تسجيل إجابتك متوقف والكاميرا شغّالة. استنى خوخة تخلص كلامها، وقول «عاوز أكمل السؤال». الكلام هنا مش بيتسجّل ضمن الإجابة.", "Answer recording is paused; the camera stays on. Wait until Khokha finishes, then say I want to continue. Side dialogue is excluded from your answer.")}</p> : recording && question ? (
 
                                 <h1 className="text-[1.375rem] font-semibold leading-[3rem] sm:text-[1.75rem]" dir="auto">{question.text}</h1>
 
@@ -2372,9 +2729,9 @@ export default function ExamRoom() {
 
                                     <p className="mt-2 text-ink-2">
 
-                                        {l("ظبّط قعدتك والإضاءة. لما تحس إنك جاهز اضغط «ابدأ الإجابة»، وساعتها السؤال هيظهر والوقت هيبدأ.",
+                                        {l("ظبّط قعدتك والإضاءة. بعد ترحيب خوخة قول «جاهز» أو «جهّزي السؤال». السؤال هيظهر والوقت هيبدأ. تقدر تستخدم زر «ابدأ الإجابة» كمان.",
 
-                                            "Get comfortable and check your lighting. When you feel ready, press Start answering: the question appears and the timer starts then.")}
+                                            "After the welcome, say ready to show the question and start the timer, or press Start answering.")}
 
                                     </p>
 
@@ -2426,7 +2783,7 @@ export default function ExamRoom() {
 
                         {phase === "preview" && (
 
-                            <Button size="lg" className="h-14 w-full text-lg shadow-pop lg:shadow-none" onClick={startRecording}>
+                            <Button size="lg" className="h-14 w-full text-lg shadow-pop lg:shadow-none" onClick={startRecording} disabled={admittingExam}>
 
                                 <Mic className="size-5" aria-hidden />{l("ابدأ الإجابة", "Start answering")}
 
@@ -2436,14 +2793,16 @@ export default function ExamRoom() {
 
                         {recording && (
 
-                            <Button size="lg" className="h-14 w-full bg-ink text-lg text-paper shadow-pop hover:bg-ink/90 lg:shadow-none" onClick={stopAndSubmit}>
+                            <Button size="lg" className="h-14 w-full bg-ink text-lg text-paper shadow-pop hover:bg-ink/90 lg:shadow-none" onClick={() => void stopAndSubmit(!multi || currentQIndex + 1 === allQuestions.length)}>
 
-                                <Square className="size-4 fill-current" aria-hidden />{l("خلصت، سلّم الإجابة", "I'm done — submit")}
+                                <Square className="size-4 fill-current" aria-hidden />{currentQIndex + 1 < allQuestions.length ? l("سلّم إجابة السؤال", "Submit this answer") : l("إنهاء الامتحان وتسليم الإجابة", "Finish exam and submit")}
 
                             </Button>
 
                         )}
 
+                        {recording && currentQIndex + 1 < allQuestions.length && <Button variant="secondary" className="mt-2 w-full" onClick={() => void stopAndSubmit(true)}>{l("إنهاء الامتحان باللي جاوبته", "Finish the exam with my answers so far")}</Button>}
+                        {voiceHint && <p role="status" className="text-sm">{voiceHint}</p>}
                     </div>
 
                 </section>

@@ -1,7 +1,7 @@
 import os
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, List, Optional
 
 import httpx
@@ -14,7 +14,10 @@ from app.api import deps
 from app.core import security
 from app.core.config import settings
 from app.models.user import User
-from app.schemas.user import UserCreate, UserOut
+from app.schemas.user import UserCreate
+from app.services import email_verification as ev
+from app.services import mailer
+from app.services.password_login import LoginTicket, password_login_permit
 
 router = APIRouter()
 
@@ -31,13 +34,21 @@ _RETIRED_FAKE_OAUTH_PASSWORDS = {
 def login_access_token(
     db: Session = Depends(deps.get_db),
     form_data: OAuth2PasswordRequestForm = Depends(),
+    ticket: LoginTicket = Depends(password_login_permit),
 ) -> Any:
+    with ticket.gate.work(ticket):
+        return _password_session(db, form_data, ticket)
+
+
+def _password_session(db: Session, form_data: OAuth2PasswordRequestForm, ticket: LoginTicket) -> Any:
     email_norm = (form_data.username or "").strip().lower()
     raw_password = form_data.password or ""
     if len(email_norm) > 254 or len(raw_password) > 128:
+        ticket.rejected = True
         raise HTTPException(status_code=400, detail="Incorrect email or password")
     if raw_password.strip().lower() in _RETIRED_FAKE_OAUTH_PASSWORDS:
         security.verify_password(raw_password, _DUMMY_HASH)
+        ticket.rejected = True
         raise HTTPException(status_code=400, detail="Incorrect email or password")
 
     user = db.query(User).filter(User.email == email_norm).first()
@@ -47,53 +58,148 @@ def login_access_token(
 
     if not user:
         security.verify_password(form_data.password, _DUMMY_HASH)  # same timing as a real miss
+        ticket.rejected = True
         raise HTTPException(status_code=400, detail="Incorrect email or password")
     if not security.verify_password(form_data.password, user.hashed_password):
+        ticket.rejected = True
         raise HTTPException(status_code=400, detail="Incorrect email or password")
     elif not user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
 
+    # Only after the password matched (so this reveals nothing to someone guessing addresses):
+    # a password sign-up must have proved its e-mail before it gets a session.
+    allowed, reason = ev.is_verified_or_legacy_allowed(user)
+    if not allowed:
+        raise HTTPException(status_code=403, detail={
+            "code": reason,
+            "message": "أكّد بريدك الإلكتروني الأول من الرابط اللي اتبعتلك، أو اطلب رابط جديد.",
+            "message_en": "Confirm your e-mail first using the link we sent you, or ask for a new one.",
+        })
+
+    if security.pwd_context.needs_update(user.hashed_password):
+        user.hashed_password = security.get_password_hash(form_data.password)
+        db.commit()
+    return _session(user)
+
+
+def _session(user: User, **extra: Any) -> dict:
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     return {
         "access_token": security.create_access_token(
-            user.id, expires_delta=access_token_expires
+            user.id, expires_delta=access_token_expires, token_version=user.token_version or 0,
         ),
         "token_type": "bearer",
+        "email_verified": bool(user.email_verified),
+        **extra,
     }
 
 
-@router.post("/register", response_model=UserOut)
+# Every sign-up / resend answers with exactly this, whether or not the address has an account, so
+# the endpoints can't be used to find out who is registered.
+_CHECK_YOUR_EMAIL = {
+    "ok": True,
+    "verification_required": True,
+    "message": "استلمنا طلبك. راجع بريدك والرسائل غير المرغوبة لرابط التأكيد. إذا لم تصلك رسالة، حاول مجددًا لاحقًا أو استخدم تسجيل الدخول بحساب Google.",
+    "message_en": "Your request has been received. Check your inbox and spam folder for a confirmation link. If no message arrives, try again later or sign in with Google.",
+}
+
+
+def _email_signup_available(db: Session) -> None:
+    from app.services.email_delivery import queue_full
+    if not mailer.configured() or queue_full(db):
+        raise HTTPException(status_code=503, detail={
+            "code": "EMAIL_SIGNUP_UNAVAILABLE",
+            "message": "التسجيل بالبريد مش متاح دلوقتي. سجّل بحساب Google.",
+            "message_en": "E-mail sign-up is not available right now. Please continue with Google.",
+        })
+
+
+@router.post("/register", status_code=202)
 def register_user(
     *,
     db: Session = Depends(deps.get_db),
     user_in: UserCreate,
 ) -> Any:
+    """
+    Creates the account, unverified, and e-mails a confirmation link; no session until it is used.
+    The reply is the same for a new address, a pending one and a taken one.
+    """
+    _email_signup_available(db)
+    email_norm = user_in.email.strip().lower()
+    full_name = (user_in.full_name or "").strip()[:120] or None
+    password_hash = security.get_password_hash(user_in.password)   # hashed on every path: same timing
     try:
-        email_norm = user_in.email.strip().lower()
         user = db.query(User).filter(User.email == email_norm).first()
-        if user:
-            raise HTTPException(
-                status_code=400,
-                detail="The user with this email already exists in the system",
+        if user is None:
+            user = User(
+                email=email_norm, hashed_password=password_hash, full_name=full_name, role=user_in.role,
+                email_verified=False, requires_email_verification=True,
             )
-        user = User(
-            email=email_norm,
-            hashed_password=security.get_password_hash(user_in.password),
-            full_name=(user_in.full_name or "").strip()[:120] or None,
-            role=user_in.role,
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        return user
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            ev.issue_and_send(db, user, password_hash, full_name, user_in.role)
+        elif not user.email_verified and not user.google_sub:
+            # An address nobody has proven yet (a pending sign-up, or an account from before
+            # verification existed). Whoever completes the link — which needs this new password —
+            # gets the account; until then nothing about it changes.
+            ev.issue_and_send(db, user, password_hash, full_name, user_in.role)
+        else:
+            ev.send_account_exists_notice(db, user)
     except HTTPException:
         raise
     except Exception:
         db.rollback()
-        raise HTTPException(
-            status_code=500,
-            detail="Registration failed due to an internal error",
-        )
+        raise HTTPException(status_code=500, detail="Registration failed due to an internal error")
+    return _CHECK_YOUR_EMAIL
+
+
+class ResendIn(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+
+
+@router.post("/auth/resend-verification", status_code=202)
+def resend_verification(payload: ResendIn, db: Session = Depends(deps.get_db)) -> Any:
+    """A fresh link for an unverified account (throttled). Same answer for every address."""
+    _email_signup_available(db)
+    user = db.query(User).filter(User.email == payload.email.strip().lower()).first()
+    if user is not None and user.is_active and not user.email_verified and not user.google_sub:
+        ev.issue_and_send(db, user, ev.latest_pending_password_hash(db, user))
+    return _CHECK_YOUR_EMAIL
+
+
+@router.post("/auth/email-verification/request", status_code=202)
+def request_my_verification(
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+) -> Any:
+    """A signed-in account from before verification existed asks to verify its address."""
+    _email_signup_available(db)
+    if current_user.email_verified:
+        return {"ok": True, "email_verified": True}
+    sent = ev.issue_and_send(db, current_user, current_user.hashed_password)
+    from app.services.email_delivery import queued_delivery
+    return {"ok": True, "sent": sent and not queued_delivery(), "queued": sent and queued_delivery()}
+
+
+class VerifyIn(BaseModel):
+    token: str = Field(..., min_length=20, max_length=200)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+@router.post("/auth/verify-email")
+def verify_email(payload: VerifyIn, db: Session = Depends(deps.get_db)) -> Any:
+    """Completes a sign-up: the link's secret plus the password chosen with it. Signs the user in."""
+    try:
+        user = ev.complete(db, payload.token, payload.password)
+    except ev.VerificationFailed as e:
+        messages = {
+            "LINK_EXPIRED": ("الرابط ده انتهت صلاحيته. اطلب رابط جديد.", "This link has expired. Ask for a new one."),
+            "PASSWORD_MISMATCH": ("كلمة المرور مش هي اللي اخترتها وانت بتسجّل.", "That is not the password chosen at sign-up."),
+        }
+        ar, en = messages.get(e.code, ("الرابط ده مش صالح أو اتستخدم قبل كده.", "This link is invalid or was already used."))
+        raise HTTPException(status_code=400, detail={"code": e.code, "message": ar, "message_en": en})
+    return _session(user)
 
 
 
@@ -146,6 +252,8 @@ def verify_google_id_token(credential: str, client_ids: List[str]) -> dict:
         raise HTTPException(status_code=401, detail="Google account e-mail is not verified")
     if not claims.get("email"):
         raise HTTPException(status_code=401, detail="Google credential has no e-mail")
+    if not str(claims.get("sub") or "").strip():
+        raise HTTPException(status_code=401, detail="Google credential has no account id")
     return claims
 
 
@@ -184,8 +292,54 @@ def login_google(
 
     google_name = str(claims.get("name") or "").strip()[:120]
     custom_name = (payload.full_name or "").strip()[:120]
+    google_sub = str(claims["sub"]).strip()[:255]
+
+    # 1. This Google account was linked before: it signs in to that account, whatever its e-mail is now.
+    linked = db.query(User).filter(User.google_sub == google_sub).first()
+    if linked is not None:
+        if not linked.is_active:
+            raise HTTPException(status_code=400, detail="Inactive user")
+        return _session(linked)
 
     user = db.query(User).filter(User.email == email_norm).first()
+    if user is not None:
+        if not user.is_active:
+            raise HTTPException(status_code=400, detail="Inactive user")
+        if user.google_sub and user.google_sub != google_sub:
+            # 2. The address belongs to an account tied to a different Google account.
+            raise HTTPException(status_code=409, detail={
+                "code": "GOOGLE_ACCOUNT_MISMATCH",
+                "message": "الحساب ده مربوط بحساب Google تاني.",
+                "message_en": "This OralIQ account is linked to a different Google account.",
+            })
+        if user.email_verified:
+            # 3. Both sides proved the same mailbox (the link earlier, Google now): link and sign in.
+            user.google_sub = google_sub
+            db.commit()
+            return _session(user)
+        # 4. Nobody had proven this address yet — a pending sign-up, or an account from before
+        #    verification existed — and Google just proved who owns it. The owner gets the account
+        #    with all its data; any password set by someone else stops working and every earlier
+        #    session is voided. Nothing is deleted or merged.
+        never_verified_signup = bool(user.requires_email_verification)
+        user.google_sub = google_sub
+        user.email_verified = True
+        user.email_verified_at = datetime.utcnow()
+        user.hashed_password = security.get_password_hash(secrets.token_urlsafe(48))
+        user.token_version = int(user.token_version or 0) + 1
+        if never_verified_signup:
+            # It never got a session, so nothing was created in it: let the owner set it up.
+            if role in GOOGLE_SIGNUP_ROLES and user.role in GOOGLE_SIGNUP_ROLES:
+                user.role = role
+            if custom_name or google_name:
+                user.full_name = custom_name or google_name
+        ev.cancel_outstanding(db, user.id)
+        db.commit()
+        db.refresh(user)
+        print(f"[Auth] e-mail ownership of user #{user.id} proven with Google; password sign-in "
+              "reset and earlier sessions revoked", flush=True)
+        return _session(user, password_login_disabled=True)
+
     if user is None:
         if role is None:
             raise HTTPException(
@@ -204,6 +358,10 @@ def login_google(
                 hashed_password=security.get_password_hash(secrets.token_urlsafe(48)),
                 full_name=(custom_name or google_name or None),
                 role=role,
+                google_sub=google_sub,
+                email_verified=True,                    # Google verified it (email_verified=true)
+                email_verified_at=datetime.utcnow(),
+                requires_email_verification=False,
             )
             db.add(user)
             db.commit()
@@ -211,11 +369,5 @@ def login_google(
         except Exception:
             db.rollback()
             raise HTTPException(status_code=500, detail="Could not create the account. Try again.")
-    elif not user.is_active:
-        raise HTTPException(status_code=400, detail="Inactive user")
 
-    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    return {
-        "access_token": security.create_access_token(user.id, expires_delta=access_token_expires),
-        "token_type": "bearer",
-    }
+    return _session(user)
