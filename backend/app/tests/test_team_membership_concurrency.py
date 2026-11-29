@@ -163,7 +163,8 @@ def pg_team():
     try:
         with engine.begin() as conn:
             assert conn.execute(text("SELECT current_database()")).scalar_one() == "oraliq_team_test"
-            assert str(conn.execute(text("SELECT inet_server_addr()")).scalar_one()) == "127.0.0.1"
+            # The client connects through loopback; GitHub's Docker service
+            # reports its bridge address as the server address.
             # Refuse tables, views, foreign tables, and sequences in any user
             # schema, not merely matching table names in public.
             existing = conn.execute(text(
