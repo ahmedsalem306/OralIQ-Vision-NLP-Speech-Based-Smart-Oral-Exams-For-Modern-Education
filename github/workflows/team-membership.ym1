@@ -1,0 +1,40 @@
+name: Team membership regression
+on:
+  push:
+    branches: [codex/team-membership-guard]
+    paths: ["backend/app/api/endpoints/billing.py", "backend/app/tests/test_team_membership_*.py", ".github/workflows/team-membership.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  membership:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: oraliq_ci
+          POSTGRES_PASSWORD: local-ci-test-only
+          POSTGRES_DB: oraliq_team_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U oraliq_ci -d oraliq_team_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements-test.txt
+      - name: Check membership and invitation behavior with dummy users
+        working-directory: backend
+        env:
+          ENV: test
+          EMAIL_BACKEND: memory
+          GRADING_WORKER_MODE: off
+          ORALIQ_ISOLATED_TEAM_TESTS: '1'
+        run: |
+          python -m pytest app/tests/test_team_membership_authorization.py app/tests/test_team_membership_concurrency.py app/tests/test_security_hardening.py -q --disable-warnings
