@@ -51,10 +51,15 @@ def _password_session(db: Session, form_data: OAuth2PasswordRequestForm, ticket:
         ticket.rejected = True
         raise HTTPException(status_code=400, detail="Incorrect email or password")
 
-    user = db.query(User).filter(User.email == email_norm).first()
+    # Hold the account row through password verification, any hash upgrade and
+    # token creation. A concurrent mailbox recovery must not be overwritten by
+    # a hash upgrade based on an older password/version snapshot.
+    user = (db.query(User).filter(User.email == email_norm)
+            .populate_existing().with_for_update().first())
     if not user:
         # Fallback case-insensitive match for legacy records
-        user = db.query(User).filter(User.email == form_data.username).first()
+        user = (db.query(User).filter(User.email == form_data.username)
+                .populate_existing().with_for_update().first())
 
     if not user:
         security.verify_password(form_data.password, _DUMMY_HASH)  # same timing as a real miss
@@ -78,7 +83,11 @@ def _password_session(db: Session, form_data: OAuth2PasswordRequestForm, ticket:
 
     if security.pwd_context.needs_update(user.hashed_password):
         user.hashed_password = security.get_password_hash(form_data.password)
+        # Bind the token to the version that passed password verification,
+        # while the row is still locked. A later recovery revokes this token.
+        result = _session(user)
         db.commit()
+        return result
     return _session(user)
 
 
