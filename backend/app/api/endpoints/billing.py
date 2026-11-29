@@ -664,7 +664,10 @@ def remove_team_member(
     current_user: User = Depends(deps.get_current_user),
 ) -> Any:
     _require_lecturer(current_user)
-    member = db.query(User).filter(User.id == member_id).first()
+    # Acceptance locks this same User row. Refresh any cached membership while
+    # holding the lock so removal cannot overwrite a newly accepted team.
+    member = (db.query(User).filter(User.id == member_id)
+              .populate_existing().with_for_update().first())
     if not member or member.owner_id != current_user.id:
         # An assistant may also leave the team themselves.
         if not (member and member.id == current_user.id and member.owner_id):
