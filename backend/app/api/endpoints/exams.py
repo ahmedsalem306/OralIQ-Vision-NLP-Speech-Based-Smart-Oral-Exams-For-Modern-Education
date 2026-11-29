@@ -366,10 +366,11 @@ def _parse_client_time(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def _existing_for_key(db: Session, key: str, user: User) -> Optional[ExamSubmission]:
+def _existing_for_key(db: Session, key: str, user: User, question_id: int) -> Optional[ExamSubmission]:
     existing = db.query(ExamSubmission).filter(ExamSubmission.submission_key == key).first()
-    if existing and existing.student_id != user.id:
-        # A submission_key is not a capability: someone else's key must not return their grade.
+    if existing and (existing.student_id != user.id or existing.question_id != question_id):
+        # A submission key belongs to one student AND one question. A retry for
+        # another exam must not be presented using the request's question context.
         raise HTTPException(status_code=409, detail="Duplicate submission key")
     return existing
 
@@ -393,7 +394,7 @@ def _accept_submission(
 ) -> tuple:
     """Synchronous part of submit (runs in a worker thread). Returns (submission, created)."""
     if key:
-        existing = _existing_for_key(db, key, current_user)
+        existing = _existing_for_key(db, key, current_user, question.id)
         if existing:
             return existing, False   # the same recording again: not a new attempt
 
@@ -409,7 +410,7 @@ def _accept_submission(
         bs.acquire_exam_seat(db, account, current_user.id, None, question.group_token or question.exam_token, commit=False)
     sitting = db.query(ExamSitting).filter_by(id=sitting.id).with_for_update().populate_existing().one()
     if sitting.status != "active":
-        existing = _existing_for_key(db, key, current_user) if key else None
+        existing = _existing_for_key(db, key, current_user, question.id) if key else None
         if existing:
             return existing, False
         raise HTTPException(409, "This exam has ended")
@@ -477,7 +478,7 @@ def _accept_submission(
     except IntegrityError:
         db.rollback()
         winner = db.query(ExamSubmission).filter(ExamSubmission.submission_key == key).first() if key else None
-        if winner and winner.student_id == current_user.id:
+        if winner and winner.student_id == current_user.id and winner.question_id == question.id:
             return winner, False
         if winner:
             raise HTTPException(status_code=409, detail="Duplicate submission key")
