@@ -51,12 +51,19 @@ class Worker:
         self.ready = threading.Event()
         self.done = threading.Event()
         self.pid = None
+        self.current_statement = None
         self.value = None
         self.error = None
 
         def run():
             try:
                 with Session() as db:
+                    # pg_stat_activity.query may truncate wide ORM SELECTs at
+                    # track_activity_query_size; retain the complete SQL here.
+                    def capture_statement(conn, cursor, statement, parameters, context, executemany):
+                        self.current_statement = statement
+
+                    event.listen(db.connection(), "before_cursor_execute", capture_statement)
                     self.pid = db.execute(text("SELECT pg_backend_pid()")).scalar_one()
                     self.ready.set()
                     self.value = action(db)
@@ -123,8 +130,10 @@ class Harness:
                     last_state = (row["state"], row["wait_event_type"], row["blockers"])
                     if row["wait_event_type"] == "Lock" and holding.pid in row["blockers"]:
                         query = row["query"].strip().upper()
+                        full_query = (waiting.current_statement or "").strip().upper()
                         assert row["state"] == "active"
-                        assert query.startswith("SELECT") and "FOR UPDATE" in query, (
+                        assert query.startswith("SELECT USERS.ID")
+                        assert full_query.startswith(query) and "FOR UPDATE" in full_query, (
                             "Expected the membership SELECT to block, not a later UPDATE"
                         )
                         return
