@@ -11,9 +11,10 @@ from PIL import Image
 from app.core.media_limits import check_image_dimensions, decode_audio_bounded
 from app.core.request_limits import RequestSizeLimitMiddleware
 from app.models.team_invitation import TeamInvitation
+from app.models.exam_submission import ExamSubmission
 from app.models.user import User
 from app.services.billing_service import utcnow
-from app.tests.test_billing import env, make_user, get_user  # noqa: F401
+from app.tests.test_billing import env, make_user, get_user, new_exam  # noqa: F401
 
 
 @pytest.fixture
@@ -134,6 +135,38 @@ def test_legacy_individual_exam_token_cannot_be_hijacked_as_a_group(env):
         "text": "Injected question", "model_answer": "Answer", "group_token": token,
     })
     assert result.status_code == 403
+
+
+def test_submission_key_cannot_replay_another_exam_or_change_result_context(env):
+    client, Session = env
+    _, lecturer = make_user(Session, "key-lecturer@example.test")
+    _, student = make_user(Session, "key-student@example.test", role="student")
+    first = new_exam(client, lecturer).json()
+    other = new_exam(client, lecturer).json()
+    assert client.get(f"/api/v1/exams/access-check/{first['group_token']}",
+                      headers=student).status_code == 200
+    payload = {"question_id": first["id"], "student_name": "Dummy",
+               "student_number": "1", "submission_key": "same-key-different-exam"}
+    accepted = client.post("/api/v1/exams/submit", headers=student, data=payload)
+    assert accepted.status_code == 202
+    with Session() as db:
+        row = db.get(ExamSubmission, accepted.json()["id"])
+        row.grading_status = "completed"
+        row.overall_score = 88.0
+        row.transcript = "Private dummy answer"
+        row.grade_visible = 0
+        db.commit()
+
+    same_question = client.post("/api/v1/exams/submit", headers=student, data=payload)
+    assert same_question.status_code == 200
+    assert same_question.json()["overall_score"] is None
+    assert same_question.json()["transcript"] is None
+
+    other_exam = client.post("/api/v1/exams/submit", headers=student,
+                             data={**payload, "question_id": other["id"]})
+    assert other_exam.status_code == 409
+    with Session() as db:
+        assert db.query(ExamSubmission).count() == 1
 
 
 def test_access_tokens_without_expiry_are_refused(env):
