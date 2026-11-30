@@ -6,11 +6,12 @@ No DATABASE_URL is used.
 Run this file serially, without pytest-xdist. The fixture refuses existing user
 relations and removes only the three tables it creates. No app startup runs.
 
-These are real transaction/row-lock tests, not HTTP/authentication tests. A
+These are real transaction/row-lock tests. For team membership, a
 before_commit event holds the first endpoint before SQLAlchemy flushes its
 changes, so an incidental UPDATE lock cannot disguise a missing FOR UPDATE.
-The second endpoint must demonstrably wait on that first transaction's SELECT
-FOR UPDATE; wall-clock delays alone never count as evidence of blocking.
+The account-recovery cases reuse this isolated fixture to test both sides of
+the password-login/recovery ordering. PostgreSQL lock evidence, not a mere
+wall-clock delay, establishes whether the intended query waited.
 """
 import os
 import threading
@@ -293,3 +294,137 @@ def test_acceptance_lock_prevents_stale_former_owner_from_removing_new_team(pg_t
         removal.result()
     assert error.value.status_code == 404
     assert_accepted(pg_team, member, new, invitation)
+
+
+def test_password_upgrade_cannot_restore_password_after_mailbox_recovery(pg_team, monkeypatch):
+    """Reuse the isolated PostgreSQL fixture to check the account row lock."""
+    from types import SimpleNamespace
+    import jwt
+    from passlib.hash import pbkdf2_sha256
+    from sqlalchemy import update
+
+    from app.api.deps import get_current_user
+    from app.api.endpoints.auth import _password_session
+    from app.core import security
+    from app.core.config import settings
+
+    old_password = "dummy-prior-password"
+    recovered_password = "dummy-recovered-password"
+    old_hash = pbkdf2_sha256.using(rounds=29_000).hash(old_password)
+    recovered_hash = security.get_password_hash(recovered_password)
+    with pg_team.Session() as db:
+        user = User(email="dummy-recovery@example.test", full_name="Dummy recovery",
+                    hashed_password=old_hash, role="student", is_active=True,
+                    email_verified=True, token_version=0)
+        db.add(user)
+        db.commit()
+        user_id = user.id
+
+    verified, proceed = pg_team.gate()
+    original_verify = security.verify_password
+
+    def pause_after_verification(password, stored_hash):
+        matches = original_verify(password, stored_hash)
+        if password == old_password and matches:
+            verified.set()
+            assert proceed.wait(WAIT_SECONDS), "Password-verification barrier expired"
+        return matches
+
+    monkeypatch.setattr(security, "verify_password", pause_after_verification)
+
+    def login(db):
+        form = SimpleNamespace(username="dummy-recovery@example.test", password=old_password)
+        return _password_session(db, form, SimpleNamespace(rejected=False))
+
+    def recover(db):
+        db.execute(update(User).where(User.id == user_id).values(
+            hashed_password=recovered_hash, token_version=1, email_verified=True))
+        db.commit()
+
+    old_login = pg_team.start(login)
+    try:
+        assert verified.wait(WAIT_SECONDS), "Old password was not verified"
+        recovery = pg_team.start(recover)
+        deadline = time.monotonic() + BLOCK_SECONDS
+        with pg_team.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            while time.monotonic() < deadline:
+                if recovery.done.is_set():
+                    raise AssertionError("Recovery completed before the login released its row lock") from recovery.error
+                row = conn.execute(text(
+                    "SELECT state, wait_event_type, query, pg_blocking_pids(pid) AS blockers "
+                    "FROM pg_stat_activity WHERE pid = :pid"
+                ), {"pid": recovery.pid}).mappings().one_or_none()
+                if row and row["wait_event_type"] == "Lock" and old_login.pid in row["blockers"]:
+                    assert row["state"] == "active"
+                    assert row["query"].strip().upper().startswith("UPDATE USERS SET")
+                    break
+                recovery.done.wait(0.02)
+            else:
+                pytest.fail("Recovery was not observed waiting on the login row lock")
+    finally:
+        proceed.set()
+
+    token = old_login.result()["access_token"]
+    recovery.result()
+    claims = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    assert claims["tv"] == 0
+    with pg_team.Session() as db:
+        current = db.get(User, user_id)
+        assert current.token_version == 1
+        assert security.verify_password(recovered_password, current.hashed_password)
+        assert not security.verify_password(old_password, current.hashed_password)
+        with pytest.raises(HTTPException) as error:
+            get_current_user(db=db, token=token)
+        assert error.value.status_code == 401
+
+
+def test_password_login_rechecks_recovered_password_after_lock_wait(pg_team):
+    from types import SimpleNamespace
+    from sqlalchemy import update
+
+    from app.api.endpoints.auth import _password_session
+    from app.core import security
+
+    old_password = "dummy-old-password"
+    recovered_password = "dummy-new-password"
+    old_hash = security.get_password_hash(old_password)
+    new_hash = security.get_password_hash(recovered_password)
+    with pg_team.Session() as db:
+        user = User(email="dummy-recovery-first@example.test", full_name="Dummy recovery",
+                    hashed_password=old_hash, role="student", is_active=True,
+                    email_verified=True, token_version=0)
+        db.add(user)
+        db.commit()
+        user_id = user.id
+
+    updated, proceed = pg_team.gate()
+
+    def recover_first(db):
+        db.execute(update(User).where(User.id == user_id).values(
+            hashed_password=new_hash, token_version=1))
+        updated.set()
+        assert proceed.wait(WAIT_SECONDS), "Recovery barrier expired"
+        db.commit()
+
+    recovery = pg_team.start(recover_first)
+    try:
+        assert updated.wait(WAIT_SECONDS), "Recovery did not update the dummy account"
+
+        def login(db):
+            form = SimpleNamespace(username="dummy-recovery-first@example.test",
+                                   password=old_password)
+            return _password_session(db, form, SimpleNamespace(rejected=False))
+
+        old_login = pg_team.start(login)
+        pg_team.assert_blocked_select(old_login, recovery)
+    finally:
+        proceed.set()
+
+    assert recovery.result() is None
+    with pytest.raises(HTTPException) as error:
+        old_login.result()
+    assert error.value.status_code == 400
+    with pg_team.Session() as db:
+        current = db.get(User, user_id)
+        assert current.token_version == 1
+        assert security.verify_password(recovered_password, current.hashed_password)
