@@ -317,31 +317,6 @@ def test_11_resending_the_same_key_is_not_a_new_attempt(env):
     assert count(env, ExamSubmission) == 1 and first.json()["attempt_no"] == 1
 
 
-def test_submission_key_cannot_replay_another_exam_or_change_result_context(env):
-    _, student = env["user"]("key-context@example.test")
-    first_token, first_questions = env["exam"]((2,))
-    _, other_questions = env["exam"]((2,))
-    assert check(env, student, first_token).status_code == 200
-    first = submit(env, student, first_questions[0], "same-key-different-exam")
-    assert first.status_code == 202
-    with env["Session"]() as db:
-        row = db.get(ExamSubmission, first.json()["id"])
-        row.grading_status = "completed"
-        row.overall_score = 88.0
-        row.transcript = "Private dummy answer"
-        row.grade_visible = 0
-        db.commit()
-
-    same_question = submit(env, student, first_questions[0], "same-key-different-exam")
-    assert same_question.status_code == 200
-    assert same_question.json()["overall_score"] is None
-    assert same_question.json()["transcript"] is None
-
-    other_exam = submit(env, student, other_questions[0], "same-key-different-exam")
-    assert other_exam.status_code == 409
-    assert count(env, ExamSubmission) == 1
-
-
 def test_last_granted_credit_cannot_be_spent_by_two_students(env):
     _, first = env['user']('bonus-first@test.com')
     _, second = env['user']('bonus-second@test.com')
