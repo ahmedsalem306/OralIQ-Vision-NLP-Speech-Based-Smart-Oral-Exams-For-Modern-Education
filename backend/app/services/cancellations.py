@@ -126,6 +126,13 @@ def record_request(db: Session, target: User, received_at: datetime, admin_id: i
 
 def resolve_and_reactivate(db: Session, c: BillingCancellationRequest, admin_id: int, note: str) -> None:
     """The lecturer stays: the subscription returns with the full time left at the e-mail's arrival."""
+    term_ids = [int(i) for i in (c.term_payment_ids or "").split(",") if i.strip().isdigit()]
+    term_payments = (db.query(Payment).filter(Payment.id.in_(term_ids)).with_for_update().all()
+                     if term_ids else [])
+    if any(p.status == "refunded" for p in term_payments):
+        raise HTTPException(status_code=409, detail=(
+            "A payment from the saved subscription was refunded after this request. "
+            "Reconcile the account before reactivating it."))
     now = bs.utcnow()
     user = db.query(User).filter(User.id == c.user_id).with_for_update().first()
     if user and c.plan_tier_at_request and c.plan_tier_at_request != "free" and c.remaining_seconds > 0:

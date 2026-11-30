@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.models.payment import Payment
+from app.models.user import User
 from app.services import billing_service as bs
 from app.services import cancellations
 from app.services import payment_gateways as gw
@@ -375,6 +376,22 @@ def test_refunding_one_renewal_keeps_the_other_month(km):
     assert u.plan_tier == "pro" and (before - u.plan_expires_at).days == 30
 
 
+def test_full_reversal_before_pay_is_terminal_even_if_pay_arrives_later(km):
+    client, Session, _, sessions = km
+    uid, h = make_user(Session, "reversed-before-pay@t.com")
+    ref = _checkout(client, h).json()["reference"]
+    reversal = _kashier_send(client, _kashier_data(ref), event="void")
+    assert reversal.status_code == 200
+    assert reversal.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert _kashier_send(client, _kashier_data(ref), event="pay").json()["status"] == "refunded"
+    sessions["s-1"] = {"status": "PAID", "merchantOrderId": ref, "amount": "199.00", "currency": "EGP"}
+    assert client.get(f"{API}/payments/{ref}", headers=h).json()["status"] == "refunded"
+    assert get_user(Session, uid).plan_tier == "free"
+    # The final reversal releases the unresolved checkout slot for a new payment.
+    assert _checkout(client, h).status_code == 200
+
+
 def test_renewals_and_plan_changes_still_work(km):
     client, Session, _, _ = km
     uid, h = make_user(Session, "renew@t.com")
@@ -682,6 +699,51 @@ def test_pause_freezes_add_on_exams_and_blocks_new_exams(km):
     u = get_user(Session, uid)
     assert u.bonus_exams == 7 and u.plan_tier == "pro"
     assert new_exam(client, h).status_code == 200
+
+
+def test_refund_during_open_cancellation_cannot_restore_refunded_entitlements(km):
+    client, Session, _, _ = km
+    uid, h, plan_ref = _subscribed(client, Session, "cancel-refund-race@t.com")
+    addon = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=10,
+                    amount=79, currency="EGP", provider="kashier", status="paid", paid_at=utcnow())
+    with Session() as db:
+        db.add(addon)
+        db.get(User, uid).bonus_exams = 10
+        db.commit()
+        addon_ref = addon.reference
+    ah = _admin(Session)
+    c = _record(client, ah, uid, utcnow())
+    assert _kashier_send(client, _kashier_data(addon_ref, amount="79.00"), event="refund").json()["refund"] == "refunded"
+    with Session() as db:
+        from app.models.billing_cancellation import BillingCancellationRequest
+        assert db.get(BillingCancellationRequest, c["id"]).bonus_exams_frozen == 0
+    # A refunded plan term makes the original saved plan snapshot stale.
+    assert _kashier_send(client, _kashier_data(plan_ref), event="refund").json()["refund"] == "refunded"
+    decision = client.post(f"{API}/admin/cancellation-requests/{c['id']}/decision", headers=ah,
+                           json={"decision": "resolved", "note": "lecturer stays"})
+    assert decision.status_code == 409
+    assert get_user(Session, uid).plan_tier == "free"
+    assert get_user(Session, uid).bonus_exams == 0
+
+
+def test_resolving_cancellation_restores_only_unreversed_addon_balance(km):
+    client, Session, _, _ = km
+    uid, h, _ = _subscribed(client, Session, "cancel-addon-refund@t.com")
+    with Session() as db:
+        db.get(User, uid).bonus_exams = 10
+        addon = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=4,
+                        amount=79, currency="EGP", provider="kashier", status="paid", paid_at=utcnow())
+        db.add(addon)
+        db.commit()
+        addon_ref = addon.reference
+    ah = _admin(Session)
+    c = _record(client, ah, uid, utcnow())
+    assert _kashier_send(client, _kashier_data(addon_ref, amount="79.00"), event="refund").json()["refund"] == "refunded"
+    decision = client.post(f"{API}/admin/cancellation-requests/{c['id']}/decision", headers=ah,
+                           json={"decision": "resolved", "note": "lecturer stays"})
+    assert decision.status_code == 200
+    assert get_user(Session, uid).plan_tier == "pro"
+    assert get_user(Session, uid).bonus_exams == 6
 
 
 def test_final_cancellation_keeps_add_on_balance_frozen_and_out_of_the_refund(km):

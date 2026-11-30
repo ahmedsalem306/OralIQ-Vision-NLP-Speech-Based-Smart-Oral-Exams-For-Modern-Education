@@ -643,11 +643,12 @@ def reverse_payment(db: Session, payment: Payment, refunded_minor: Optional[int]
     if payment.status == "refunded":
         return "already_refunded"
     if payment.status not in ("paid", "refund_review"):
-        # Nothing was granted. A reversal confirmed by the gateway also settles an unresolved
-        # payment: it is not paid, so the lecturer may check out again.
+        # Nothing was granted, but a confirmed full reversal must be terminal. A late pay
+        # callback (or reconciliation) must never activate the same cancelled checkout.
         _append_note(payment, f"refund/void reported by {source} while {payment.status}")
-        if payment.status in OPEN_STATUSES:
-            payment.status = "failed"
+        payment.status = "refunded"
+        payment.refunded_at = when or utcnow()
+        payment.refunded_amount_minor = refunded_minor
         db.commit()
         log_billing(f"payment {payment.reference}: refund/void reported by {source} on an unpaid payment — nothing to take back")
         return "not_paid"
@@ -656,8 +657,16 @@ def reverse_payment(db: Session, payment: Payment, refunded_minor: Optional[int]
         refresh_account_state(db, user)
         if payment.kind == "addon":
             remove = int(payment.addon_exams or ADDON_EXAMS_PER_PACK)
-            have = int(user.bonus_exams or 0)
-            user.bonus_exams = max(0, have - remove)
+            from app.models.billing_cancellation import BillingCancellationRequest
+            paused = (db.query(BillingCancellationRequest)
+                      .filter(BillingCancellationRequest.user_id == user.id,
+                              BillingCancellationRequest.status == "open")
+                      .with_for_update().first())
+            # During cancellation the purchased balance lives in the frozen snapshot.
+            balance = paused if paused is not None else user
+            field = "bonus_exams_frozen" if paused is not None else "bonus_exams"
+            have = int(getattr(balance, field) or 0)
+            setattr(balance, field, max(0, have - remove))
             if have < remove:
                 log_billing(f"payment {payment.reference}: {remove - have} refunded add-on exams were already used")
         elif (user.plan_tier or "free").lower() == payment.plan_id and user.plan_expires_at:
