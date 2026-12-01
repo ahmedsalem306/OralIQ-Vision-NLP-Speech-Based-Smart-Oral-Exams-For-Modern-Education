@@ -184,6 +184,11 @@ def run_migrations():
         _exec_ddl("CREATE INDEX IF NOT EXISTS ix_users_plan_tier ON users (plan_tier)")
 
         if "questions" in table_names:
+            # Preserve existing Khokha exam links; new exams pass an explicit plain mode.
+            _add_column("questions", "khokha_enabled",
+                        f"ALTER TABLE questions ADD COLUMN {'IF NOT EXISTS ' if is_pg else ''}khokha_enabled BOOLEAN NOT NULL DEFAULT TRUE")
+            _add_column("questions", "khokha_entitlement_required",
+                        f"ALTER TABLE questions ADD COLUMN {'IF NOT EXISTS ' if is_pg else ''}khokha_entitlement_required BOOLEAN NOT NULL DEFAULT FALSE")
             # Exams that existed before attempt limits get 1 attempt, the product default.
             ine = "IF NOT EXISTS " if is_pg else ""
             for column in ("opens_at", "closes_at"):
@@ -276,6 +281,7 @@ def _run_billing_migrations(is_pg: bool, has_questions: bool) -> None:
     from sqlalchemy import text
 
     billing_columns = [
+        ("khokha_expires_at", "TIMESTAMP"),
         ("plan_period", "VARCHAR"),
         ("plan_started_at", "TIMESTAMP"),
         ("plan_expires_at", "TIMESTAMP"),

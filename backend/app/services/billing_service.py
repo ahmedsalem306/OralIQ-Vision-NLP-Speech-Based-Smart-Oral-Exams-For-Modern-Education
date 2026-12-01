@@ -111,6 +111,16 @@ def refresh_account_state(db: Session, account: User) -> User:
 
 # ── Limits ────────────────────────────────────────────────────────────────────
 
+def khokha_addon_active(account: User) -> bool:
+    """The owner's separate add-on and base plan must both still be active."""
+    now = utcnow()
+    return bool(
+        get_plan(account.plan_tier)["id"] != "free"
+        and account.khokha_expires_at
+        and account.khokha_expires_at > now
+        and (not account.plan_expires_at or account.plan_expires_at > now)
+    )
+
 def effective_limits(account: User) -> Dict[str, Any]:
     plan = get_plan(account.plan_tier)
     max_exams = plan["max_exams"]
@@ -122,6 +132,15 @@ def effective_limits(account: User) -> Dict[str, Any]:
             max_students = account.custom_max_students
     return {
         "plan": plan,
+        "khokha_addon": {
+            "active": khokha_addon_active(account),
+            "expires_at": _iso(account.khokha_expires_at),
+            "checkout_available": False,
+            "proposed_monthly_price_egp": (
+                round(plan["price_egp"] * 0.20)
+                if plan["id"] in ("pro", "campus") else None
+            ),
+        },
         "max_exams": max_exams,
         "max_students": max_students,
         "max_questions_per_exam": plan["max_questions_per_exam"],
@@ -734,6 +753,7 @@ def billing_status(db: Session, user: User) -> Dict[str, Any]:
 
     return {
         "plan": plan,
+        "khokha_addon": limits["khokha_addon"],
         "plan_tier": plan["id"],
         "plan_period": account.plan_period,
         "plan_updated_at": account.plan_updated_at or _iso(account.plan_started_at),

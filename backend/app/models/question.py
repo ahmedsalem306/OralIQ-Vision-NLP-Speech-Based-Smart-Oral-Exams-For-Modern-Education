@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime
+from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, Boolean
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.core.database import Base
@@ -14,6 +14,10 @@ class Question(Base):
     difficulty = Column(String, default="medium")   # easy, medium, hard
     category = Column(String, default="general")
     duration_minutes = Column(Integer, default=2)
+    # Existing links are migrated to True; newly created exams explicitly default to plain.
+    khokha_enabled = Column(Boolean, nullable=False, default=False, server_default="0")
+    # False for pre-add-on links, so their original Khokha flow remains available.
+    khokha_entitlement_required = Column(Boolean, nullable=False, default=False, server_default="0")
 
     # Ownership & sharing
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=True)

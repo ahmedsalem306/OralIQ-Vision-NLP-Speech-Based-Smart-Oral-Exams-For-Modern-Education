@@ -83,6 +83,7 @@ function newSubmissionKey(): string {
 
 
 interface ExamQuestion {
+    khokha_enabled: boolean;
 
     id: number;
 
@@ -252,6 +253,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
         setPaused(next !== "answer");
     }
     function warn(direction: string) {
+        if (!question?.khokha_enabled) return;
         const state = camera.current;
         if (stopping.current || mode.current === "avatar" || warnedDirection.current === direction || performance.now() - state.last < 2500) return;
         warnedDirection.current = direction;
@@ -262,6 +264,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
         playCue(availableClip(state.warned === 1 ? "attention_warning" : "attention_warning_repeat", "attention_warning"));
     }
     function front() {
+        if (!question?.khokha_enabled) return;
         if (stopping.current || mode.current !== "side") return;
         if (!answerGate.current.resume(true, false)) return;
         setCapture("answer");
@@ -534,6 +537,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
 
         const buildQ = (q: any): ExamQuestion => ({
+            khokha_enabled: q.khokha_enabled !== false,
 
             id: q.id,
 
@@ -1580,10 +1584,14 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
         }
 
         sittingIdRef.current = 0;
-        await prepareMicrophone(s);
+        if (question.khokha_enabled) await prepareMicrophone(s);
         stopping.current = false;
-        setCapture("avatar");
-        playCue("welcome");
+        if (question.khokha_enabled) {
+            setCapture("avatar");
+            playCue("welcome");
+        } else {
+            setCapture("side");
+        }
         setPhase("preview");
 
         phaseRef.current = "preview";
@@ -1607,8 +1615,8 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
     const startRecording = useCallback(async () => {
 
         if (!stream || !examToken || admissionPendingRef.current || phaseRef.current !== "preview") return;
-        if (!mic.current?.ready) await prepareMicrophone(stream);
-        if (!mic.current?.ready) {
+        if (question?.khokha_enabled && !mic.current?.ready) await prepareMicrophone(stream);
+        if (question?.khokha_enabled && !mic.current?.ready) {
             setErrorMsg(l("الميكروفون مش جاهز لتفاعل خوخة. اتأكد من إذن الميكروفون وجرب البداية تاني؛ المحاولة لسه ما بدأتش.", "The microphone is not ready. Check microphone permission and retry; no attempt has started."));
             return;
         }
@@ -1673,7 +1681,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
             setVoiceHint(l("التحكم بالصوت غير متاح. استخدم الأزرار.", "Khokha microphone is unavailable. The exam will not start until it works; press Start to retry."));
         }
         setCapture("answer");
-        playCue("listening");
+        if (question?.khokha_enabled) playCue("listening");
         // Fresh timers — preview wait must not count as gaze/violation time
 
         antiCheatAlertsRef.current = {};
@@ -2000,9 +2008,9 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
         sittingIdRef.current = 0;
         stopping.current = false;
-        if (nextStream?.active) await prepareMicrophone(nextStream);
+        if (nextStream?.active && question?.khokha_enabled) await prepareMicrophone(nextStream);
         setCapture("side");
-        playCue("waiting");
+        if (question?.khokha_enabled) playCue("waiting");
         setPhase("preview");
 
         phaseRef.current = "preview";
@@ -2086,7 +2094,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                 <h1 className="text-2xl font-bold">{l("قبل ما تبدأ", "Before you start")}</h1>
 
-                <div className="mt-5"><ExamPrivacyNotice compact /></div>
+                <div className="mt-5"><ExamPrivacyNotice compact khokhaEnabled={question?.khokha_enabled} /></div>
 
                 {question ? (
 
@@ -2193,7 +2201,9 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                         <Camera className="size-3.5 shrink-0" aria-hidden />
 
-                        {l("هنطلب إذن الكاميرا والميكروفون. بعد دخول الغرفة قول «جاهز» أو اضغط «ابدأ الإجابة»؛ السؤال والوقت بيبدأوا ساعتها.", "We'll ask for camera and microphone access. The question appears when you press Start answering — the timer starts then.")}
+                        {question?.khokha_enabled
+                            ? l("هنطلب إذن الكاميرا والميكروفون. بعد دخول الغرفة قول «جاهز» أو اضغط «ابدأ الإجابة»؛ السؤال والوقت بيبدأوا ساعتها.", "We'll ask for camera and microphone access. Say ready or press Start answering.")
+                            : l("هنطلب إذن الكاميرا والميكروفون. اضغط «ابدأ الإجابة» لإظهار السؤال وبدء الوقت.", "Allow camera and microphone, then press Start answering to show the question and start the timer.")}
 
                     </p>
 
@@ -2211,7 +2221,9 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                         />
 
-                        {l("قرأت الإرشادات وإشعار الخصوصية وأوافق على إرسال إجابتي الصوتية إلى خدمة التفريغ الصوتي لتحويلها إلى نص وفهم أوامر خوخة.", "I have read the instructions and privacy notice and agree to send my audio answer to the transcription service for transcription and Khokha voice controls.")}
+                        {question?.khokha_enabled
+                            ? l("قرأت الإرشادات وإشعار الخصوصية وأوافق على إرسال إجابتي الصوتية إلى خدمة التفريغ الصوتي لتحويلها إلى نص وفهم أوامر خوخة.", "I agree to audio transcription and Khokha voice controls as described in the privacy notice.")
+                            : l("قرأت الإرشادات وإشعار الخصوصية وأوافق على إرسال إجابتي الصوتية للتفريغ والتصحيح.", "I agree to audio transcription and grading as described in the privacy notice.")}
 
                     </label>
 
@@ -2347,7 +2359,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                     </p>
 
-                    {!hasNext && <PeachVideo cue={{clip:availableClip("exam_finished_alt", "exam_finished"),serial:0}} className="mx-auto h-24" />}
+                    {!hasNext && question?.khokha_enabled && <PeachVideo cue={{clip:availableClip("exam_finished_alt", "exam_finished"),serial:0}} className="mx-auto h-24" />}
                     <DrawnCheck className="mx-auto mt-3 size-14 text-pass" />
 
                     <h1 className="mt-3 text-2xl font-bold">{l("إجابتك اتسلّمت", "Your answer is in")}</h1>
@@ -2591,12 +2603,12 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
             <main className="mx-auto grid w-full max-w-6xl flex-1 content-start gap-3 px-3 py-3 sm:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,400px)] lg:gap-10 lg:py-10">
 
-                {!recording && <div className="lg:col-span-2"><ExamPrivacyNotice compact /></div>}
+                {!recording && <div className="lg:col-span-2"><ExamPrivacyNotice compact khokhaEnabled={question?.khokha_enabled} /></div>}
 
                 {/* ── Camera ── */}
 
-                <section className="grid grid-cols-2 items-center gap-2 lg:order-2 lg:self-start" aria-label={l("الكاميرا", "Camera")}>
-                    <PeachVideo cue={cue} ended={clipEnded} playing={() => { if (!stopping.current) setCapture("avatar"); }} unavailable={() => { setCapture("side"); setVoiceHint(l("المتصفح موقف صوت خوخة. اضغط «تشغيل صوت خوخة»؛ الكاميرا شغّالة وتسجيل الإجابة يفضل متوقف لحد ما تقول «عاوز أكمل السؤال».", "Tap Enable Khokha audio. Camera stays on. Answer recording stays paused until you explicitly ask to resume.")); front(); }} zoom={1.35} className="h-[clamp(180px,28dvh,260px)] w-full lg:h-72" />
+                <section className={cn("grid items-center gap-2 lg:order-2 lg:self-start", question?.khokha_enabled ? "grid-cols-2" : "grid-cols-1")} aria-label={l("الكاميرا", "Camera")}>
+                    {question?.khokha_enabled && <PeachVideo cue={cue} ended={clipEnded} playing={() => { if (!stopping.current) setCapture("avatar"); }} unavailable={() => { setCapture("side"); setVoiceHint(l("المتصفح موقف صوت خوخة. اضغط «تشغيل صوت خوخة»؛ الكاميرا شغّالة وتسجيل الإجابة يفضل متوقف لحد ما تقول «عاوز أكمل السؤال».", "Tap Enable Khokha audio. Camera stays on. Answer recording stays paused until you explicitly ask to resume.")); front(); }} zoom={1.35} className="h-[clamp(180px,28dvh,260px)] w-full lg:h-72" />}
                     {coveredFace && <EyeVisibilityMonitor videoRef={videoRef} examToken={examToken || ""} active={recording} />}
 
                     <div className={cn(
@@ -2667,7 +2679,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                     </div>
 
-                    <p className="col-span-2 text-center text-xs text-ink-3">
+                    <p className={cn("text-center text-xs text-ink-3", question?.khokha_enabled && "col-span-2")}>
 
                         {phase === "preview"
 
@@ -2717,7 +2729,7 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                         >
 
-                            {recording && paused ? <p role="status">{l("تسجيل إجابتك متوقف والكاميرا شغّالة. استنى خوخة تخلص كلامها، وقول «عاوز أكمل السؤال». الكلام هنا مش بيتسجّل ضمن الإجابة.", "Answer recording is paused; the camera stays on. Wait until Khokha finishes, then say I want to continue. Side dialogue is excluded from your answer.")}</p> : recording && question ? (
+                            {recording && paused && question?.khokha_enabled ? <p role="status">{l("تسجيل إجابتك متوقف والكاميرا شغّالة. استنى خوخة تخلص كلامها، وقول «عاوز أكمل السؤال». الكلام هنا مش بيتسجّل ضمن الإجابة.", "Answer recording is paused; the camera stays on. Wait until Khokha finishes, then say I want to continue. Side dialogue is excluded from your answer.")}</p> : recording && question ? (
 
                                 <h1 className="text-[1.375rem] font-semibold leading-[3rem] sm:text-[1.75rem]" dir="auto">{question.text}</h1>
 
@@ -2729,9 +2741,11 @@ function ExamRoomSession({ examToken }: { examToken: string }) {
 
                                     <p className="mt-2 text-ink-2">
 
-                                        {l("ظبّط قعدتك والإضاءة. بعد ترحيب خوخة قول «جاهز» أو «جهّزي السؤال». السؤال هيظهر والوقت هيبدأ. تقدر تستخدم زر «ابدأ الإجابة» كمان.",
-
-                                            "After the welcome, say ready to show the question and start the timer, or press Start answering.")}
+                                        {question?.khokha_enabled
+                                            ? l("ظبّط قعدتك والإضاءة. بعد ترحيب خوخة قول «جاهز» أو «جهّزي السؤال». السؤال هيظهر والوقت هيبدأ. تقدر تستخدم زر «ابدأ الإجابة» كمان.",
+                                                "After the welcome, say ready to show the question and start the timer, or press Start answering.")
+                                            : l("ظبّط قعدتك والإضاءة، وبعدين اضغط «ابدأ الإجابة». السؤال والوقت هيظهروا ساعتها.",
+                                                "Settle in and adjust the lighting, then press Start answering to show the question and begin the timer.")}
 
                                     </p>
 

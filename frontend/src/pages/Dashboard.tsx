@@ -29,13 +29,15 @@ interface ExamGroup {
 
 type ResultsPolicy = "manual" | "immediate";
 
-const emptyDraft = { text: "", model_answer: "", keywords: "", category: "", difficulty: "medium" as Difficulty, duration_minutes: 1, max_attempts: 1, results_policy: "manual" as ResultsPolicy };
+const emptyDraft = { text: "", model_answer: "", keywords: "", category: "", difficulty: "medium" as Difficulty, duration_minutes: 1, max_attempts: 1, results_policy: "manual" as ResultsPolicy, khokha_enabled: false };
 
 export default function Dashboard() {
     const { l, lang } = useI18n();
     const toast = useToast();
     const [params, setParams] = useSearchParams();
     const [questions, setQuestions] = useState<Question[]>([]);
+    const [khokhaAvailable, setKhokhaAvailable] = useState(false);
+    const [khokhaProposedPrice, setKhokhaProposedPrice] = useState<number | null>(null);
     const [loading, setLoading] = useState(true);
     const [pageError, setPageError] = useState("");
     const [loadError, setLoadError] = useState("");
@@ -75,6 +77,12 @@ export default function Dashboard() {
             .then((res) => setQuestions(res.data))
             .catch((err) => setLoadError(getApiErrorMessage(err, l("تعذّر تحميل الأسئلة.", "Couldn't load questions."))))
             .finally(() => setLoading(false));
+        api.get("/billing/status")
+            .then((res) => {
+                setKhokhaAvailable(!!res.data?.khokha_addon?.active);
+                setKhokhaProposedPrice(res.data?.khokha_addon?.proposed_monthly_price_egp ?? null);
+            })
+            .catch(() => { setKhokhaAvailable(false); setKhokhaProposedPrice(null); });
     }, [l]);
     useEffect(() => { load(); }, [load]);
 
@@ -119,7 +127,7 @@ export default function Dashboard() {
     // ── Editor ────────────────────────────────────────────────────────────────
     const openEditor = (group: ExamGroup | null) => {
         setGroupToken(group?.token ?? null);
-        setDraft({ ...emptyDraft, category: group?.questions[0]?.category && group.questions[0].category !== "general" ? group.questions[0].category : "" });
+        setDraft({ ...emptyDraft, khokha_enabled: !!group?.questions[0]?.khokha_enabled, category: group?.questions[0]?.category && group.questions[0].category !== "general" ? group.questions[0].category : "" });
         setAddedNow([]);
         setEditorError("");
         resetFields();
@@ -142,7 +150,7 @@ export default function Dashboard() {
             setQuestions((p) => [...p, data]);
             setAddedNow((p) => [...p, data]);
             if (!groupToken) setGroupToken(data.group_token);
-            setDraft((d) => ({ ...emptyDraft, category: d.category, difficulty: d.difficulty, duration_minutes: d.duration_minutes, max_attempts: d.max_attempts, results_policy: d.results_policy }));
+            setDraft((d) => ({ ...emptyDraft, category: d.category, difficulty: d.difficulty, duration_minutes: d.duration_minutes, max_attempts: d.max_attempts, results_policy: d.results_policy, khokha_enabled: d.khokha_enabled }));
             if (!addAnother) {
                 setEditorOpen(false);
                 toast(l("اتحفظ السؤال", "Question saved"));
@@ -285,6 +293,7 @@ export default function Dashboard() {
                                             {category && category !== "general" ? category : l("امتحان شفوي", "Oral exam")}
                                         </h2>
                                         <div className="mt-2 flex flex-wrap items-center gap-2 text-sm font-bold text-ink-2">
+                                            <Badge tone="neutral">{g.questions[0]?.khokha_enabled ? l("بخوخة", "With Khokha") : l("عادي", "Standard")}</Badge>
                                             <Badge tone="pen">{countOf(lang, g.questions.length, NOUNS.question)}</Badge>
                                             <Badge tone="neutral" icon={<Clock aria-hidden />}>{countOf(lang, total, NOUNS.minute)}</Badge>
                                             <span className="px-1 font-bold text-ink-2">{formatDate(g.createdAt, lang)}</span>
@@ -410,6 +419,26 @@ export default function Dashboard() {
                 {editorError && <Alert tone="error" className="mb-5">{editorError}</Alert>}
 
                 <div ref={editorFields} className="grid gap-5">
+                    {!groupToken && (
+                        <fieldset>
+                            <legend className="mb-2 text-[0.95rem] font-extrabold text-ink">{l("نوع الامتحان", "Exam experience")}</legend>
+                            <div className="grid gap-2 sm:grid-cols-2">
+                                <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-rule bg-sheet p-3">
+                                    <input type="radio" name="exam-mode" checked={!draft.khokha_enabled} onChange={() => setDraft({ ...draft, khokha_enabled: false })} />
+                                    {l("امتحان شفوي عادي", "Standard oral exam")}
+                                </label>
+                                <label className={cn("flex items-center gap-2 rounded-xl border border-rule bg-sheet p-3", khokhaAvailable ? "cursor-pointer" : "opacity-60")}>
+                                    <input type="radio" name="exam-mode" checked={draft.khokha_enabled} disabled={!khokhaAvailable} onChange={() => setDraft({ ...draft, khokha_enabled: true })} />
+                                    {l("خوخة — إضافة شهرية", "Khokha — monthly add-on")}
+                                </label>
+                            </div>
+                            {!khokhaAvailable && <p className="mt-2 text-sm text-ink-2">
+                                {khokhaProposedPrice == null
+                                    ? l("إضافة خوخة الشهرية لم تُفعّل لحسابك بعد. الامتحان العادي متاح الآن.", "The Khokha monthly add-on is not active yet. Standard exams are available.")
+                                    : l(`سعر مبدئي: ${khokhaProposedPrice} جنيه شهريًا فوق الاشتراك. الدفع غير متاح بعد؛ الامتحان العادي متاح الآن.`, `Proposed price: EGP ${khokhaProposedPrice}/month on top of your plan. Checkout is not available yet.`)}
+                            </p>}
+                        </fieldset>
+                    )}
                     <Field
                         label={l("السؤال", "Question")} htmlFor="q-text" error={fieldErrors["q-text"] && l("اكتب السؤال اللي الطالب هيجاوب عليه.", "Write the question the student will answer.")}
                         action={<VoiceRecordButton hint={l("سؤال امتحان شفوي", "oral exam question")} onTranscribed={(t) => setDraft((d) => ({ ...d, text: d.text ? `${d.text} ${t}` : t }))} />}

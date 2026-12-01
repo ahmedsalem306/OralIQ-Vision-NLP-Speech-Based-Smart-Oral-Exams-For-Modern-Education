@@ -96,6 +96,16 @@ def create_question(
                     ),
                 )
 
+    # Khokha is a separate monthly entitlement. Existing exam links keep their
+    # original mode; a caller cannot turn it on by changing a later question.
+    khokha_enabled = bool(question_in.khokha_enabled)
+    if is_new_exam_group and khokha_enabled:
+        if not bs.khokha_addon_active(account):
+            raise HTTPException(status_code=402, detail="Khokha monthly add-on is required")
+    elif not is_new_exam_group:
+        group_leader = min(group_questions, key=lambda q: (q.order_index or 0, q.id))
+        khokha_enabled = bool(group_leader.khokha_enabled)
+
     # Plan limits: questions per exam + answer duration (402 with upgrade code)
     bs.check_question_limits(db, account, group_size_before, question_in.duration_minutes, group_minutes_before)
 
@@ -122,6 +132,11 @@ def create_question(
             results_policy = leader.results_policy or "manual"   # also the exam's, not per question
             results_published_at, results_published_by = leader.results_published_at, leader.results_published_by
         question = Question(
+            khokha_enabled=khokha_enabled,
+            khokha_entitlement_required=(
+                bool(group_leader.khokha_entitlement_required)
+                if not is_new_exam_group else khokha_enabled
+            ),
             text=question_in.text,
             model_answer=question_in.model_answer,
             keywords=question_in.keywords,

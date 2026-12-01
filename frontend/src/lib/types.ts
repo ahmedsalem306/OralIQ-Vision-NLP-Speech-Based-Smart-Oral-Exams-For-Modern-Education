@@ -11,6 +11,7 @@ export interface Me {
 export const isLecturerRole = (role?: string | null) => !!role && ["lecturer", "hr", "admin"].includes(role);
 
 export interface Question {
+    khokha_enabled?: boolean;
     id: number;
     text: string;
     model_answer: string;

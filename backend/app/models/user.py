@@ -24,6 +24,7 @@ class User(Base):
     plan_period = Column(String, nullable=True)           # monthly | term | yearly
     plan_started_at = Column(DateTime, nullable=True)     # naive UTC
     plan_expires_at = Column(DateTime, nullable=True)     # naive UTC; NULL = no expiry (free)
+    khokha_expires_at = Column(DateTime, nullable=True)   # separate monthly add-on entitlement
     cycle_started_at = Column(DateTime, nullable=True)    # start of current 30-day quota cycle
     cycle_exams_used = Column(Integer, default=0)         # exams created in current cycle (paid plans)
     lifetime_attempts_started = Column(Integer, default=0)  # never reset on downgrade/deletion

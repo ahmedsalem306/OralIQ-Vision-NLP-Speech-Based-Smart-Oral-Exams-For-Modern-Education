@@ -25,6 +25,7 @@ class ExamSchedule(BaseModel):
 
 
 class QuestionBase(BaseModel):
+    khokha_enabled: bool = False
     opens_at: Optional[datetime] = None
     closes_at: Optional[datetime] = None
 
@@ -67,6 +68,7 @@ class QuestionPublicOut(BaseModel):
     Strictly omits `model_answer` and `keywords` to prevent answer-key leakage in DevTools.
     """
     id: int
+    khokha_enabled: bool = False
     opens_at: Optional[datetime] = None
     closes_at: Optional[datetime] = None
 

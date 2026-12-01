@@ -39,6 +39,9 @@ async def exam_dialogue(sitting_id: int, audio: UploadFile = File(...), mode: st
     sitting = db.query(ExamSitting).filter_by(id=sitting_id, user_id=current_user.id, status="active").first()
     if sitting is None or sitting.deadline_at < exam_sessions.now():
         raise HTTPException(403, "No active exam")
+    questions = exam_sessions.exam_questions(db, sitting.exam_key)
+    if not questions or not questions[0].khokha_enabled:
+        raise HTTPException(403, "Khokha is not enabled for this exam")
     return await _recognize_control(audio, mode)
 
 
@@ -51,6 +54,12 @@ async def preview_dialogue(group_token: str, audio: UploadFile = File(...), mode
     questions = exam_sessions.exam_questions(db, group_token)
     if not questions:
         raise HTTPException(404, "Exam not found")
+    if not questions[0].khokha_enabled:
+        raise HTTPException(403, "Khokha is not enabled for this exam")
+    if questions[0].khokha_entitlement_required:
+        creator = db.get(User, questions[0].creator_id) if questions[0].creator_id else None
+        if creator is None or not bs.khokha_addon_active(bs.get_billing_account(db, creator)):
+            raise HTTPException(402, "Khokha monthly add-on has expired")
     service_pause.ensure_exam_available(db, questions[0])
     exam_schedule.require_admission(questions[0], exam_sessions.now())
     if not exam_eligibility(group_token, db, current_user)["allowed"]:
@@ -340,6 +349,10 @@ def exam_access_check(
     if creator is not None:
         account = bs.get_billing_account(db, creator)
         bs.refresh_account_state(db, account)
+        if (sitting is None and question.khokha_enabled
+                and question.khokha_entitlement_required
+                and not bs.khokha_addon_active(account)):
+            raise HTTPException(status_code=402, detail="Khokha monthly add-on has expired")
         if sitting is None:
             bs.ensure_attempt_available(account)
         # New seats and credits commit with the sitting; failed admission reserves neither.
