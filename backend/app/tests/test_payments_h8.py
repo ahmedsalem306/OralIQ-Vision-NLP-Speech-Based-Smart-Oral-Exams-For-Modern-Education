@@ -454,6 +454,48 @@ def test_unverified_pending_reversal_blocks_late_pay_for_manual_review(km):
     assert get_user(Session, uid).plan_tier == "free"
 
 
+def test_verified_reversal_after_pending_review_keeps_earlier_paid_plan(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "pending-review-plan@t.com")
+    _pay(client, h)
+    original_expiry = get_user(Session, uid).plan_expires_at
+    ref = _checkout(client, h).json()["reference"]
+
+    assert _kashier_send(client, _kashier_data(ref), event="refund").json()["refund"] == "needs_review"
+    assert _payment(Session, ref).status == "refund_review"
+    assert _payment(Session, ref).paid_at is None
+    result = _kashier_send(client, _kashier_data(ref, transactionId=f"refund:{ref}"), event="refund")
+
+    assert result.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert get_user(Session, uid).plan_expires_at == original_expiry
+
+
+def test_verified_reversal_after_pending_review_keeps_other_addon_balance(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "pending-review-addon@t.com")
+    _pay(client, h)
+    update_user(Session, uid, bonus_exams=10)
+    # Add-on checkout is currently disabled, but historical gateway payments can still
+    # receive delayed callbacks. Keep an unrelated, already-paid add-on balance intact.
+    db = Session()
+    pending = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=10,
+                      amount=50, currency="EGP", provider="kashier", status="pending")
+    db.add(pending)
+    db.commit()
+    ref = pending.reference
+    db.close()
+    amount = "50.00"
+
+    assert _kashier_send(client, _kashier_data(ref, amount=amount), event="refund").json()["refund"] == "needs_review"
+    result = _kashier_send(client, _kashier_data(ref, amount=amount,
+                                                transactionId=f"refund:{ref}"), event="refund")
+
+    assert result.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert get_user(Session, uid).bonus_exams == 10
+
+
 def test_renewals_and_plan_changes_still_work(km):
     client, Session, _, _ = km
     uid, h = make_user(Session, "renew@t.com")

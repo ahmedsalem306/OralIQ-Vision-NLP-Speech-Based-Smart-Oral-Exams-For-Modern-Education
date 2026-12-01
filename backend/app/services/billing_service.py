@@ -642,9 +642,11 @@ def reverse_payment(db: Session, payment: Payment, refunded_minor: Optional[int]
     """
     if payment.status == "refunded":
         return "already_refunded"
-    if payment.status not in ("paid", "refund_review"):
-        # Nothing was granted, but a confirmed full reversal must be terminal. A late pay
-        # callback (or reconciliation) must never activate the same cancelled checkout.
+    granted = payment.status == "paid" or (payment.status == "refund_review" and payment.paid_at is not None)
+    if not granted:
+        # An unverified reversal can move a pending checkout to refund_review without ever
+        # granting its entitlement. A later confirmed reversal must close that checkout,
+        # but must not take back another payment's plan days or add-on balance.
         _append_note(payment, f"refund/void reported by {source} while {payment.status}")
         payment.status = "refunded"
         payment.refunded_at = when or utcnow()
