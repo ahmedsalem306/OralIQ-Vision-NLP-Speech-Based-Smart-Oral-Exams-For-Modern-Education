@@ -1,0 +1,42 @@
+name: Payment safety regression
+
+on:
+  pull_request:
+    paths:
+      - "backend/app/services/billing_service.py"
+      - "backend/app/services/cancellations.py"
+      - "backend/app/services/payment_gateways.py"
+      - "backend/app/api/endpoints/billing.py"
+      - "backend/app/tests/test_payments_h8.py"
+      - "backend/app/tests/test_billing.py"
+      - "backend/app/tests/test_billing_production_guard.py"
+      - ".github/workflows/payment-safety.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  payment-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements-test.txt
+      - name: Test payment and billing paths with dummy data
+        working-directory: backend
+        env:
+          ENV: test
+          EMAIL_BACKEND: memory
+          GRADING_WORKER_MODE: off
+        run: >-
+          python -m pytest
+          app/tests/test_payments_h8.py
+          app/tests/test_billing.py
+          app/tests/test_billing_production_guard.py
+          -q --disable-warnings
