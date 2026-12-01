@@ -438,8 +438,8 @@ def _kashier_payment(db: Session, data: dict) -> Optional[Payment]:
 
 def _kashier_reversal(db: Session, event: str, status: str, data: dict) -> dict:
     """
-    A signed refund / partial_refund / void / reversal. Never a success: it can only take back
-    what the payment granted. A void / reversal / refund of the whole amount removes the
+    A refund / partial_refund / void / reversal with signed transaction data and a separately
+    verified operation. A void / reversal / refund of the whole amount removes the
     entitlement; a partial one (partial_refund, or a smaller amount) is flagged for an admin.
     """
     if status != "SUCCESS":
@@ -449,6 +449,33 @@ def _kashier_reversal(db: Session, event: str, status: str, data: dict) -> dict:
     if not payment:
         bs.log_billing(f"Kashier {event} for no matching payment ({data.get('merchantOrderId')}) — unresolved, check the Kashier dashboard")
         return {"received": True, "matched": False, "ignored": event}
+    # Kashier signs fields inside `data`, not the top-level `event`. Verify that the signed
+    # transaction id really denotes this operation before a webhook removes entitlements.
+    try:
+        detail = gw.kashier_transaction_details(str(data.get("transactionId") or ""))
+        operations = detail.get("transactions") if isinstance(detail.get("transactions"), list) else []
+        verified = (
+            str(detail.get("transactionId")) == str(data.get("transactionId"))
+            and str(detail.get("merchantOrderId")) == payment.reference
+            and str(detail.get("currency") or "").upper() == payment.currency.upper()
+            and any(isinstance(op, dict)
+                    and str(op.get("transactionId")) == str(data.get("transactionId"))
+                    and str(op.get("operation") or "").lower() == event
+                    and str(op.get("status") or "").upper() == "SUCCESS"
+                    for op in operations)
+        )
+    except gw.GatewayError as exc:
+        bs.log_billing(f"payment {payment.reference}: reversal lookup unavailable ({exc})")
+        verified = False
+    if not verified:
+        if payment.status in OPEN_STATUSES:
+            # Do not activate a late pay while a possible reversal is being reconciled.
+            payment.status = "refund_review"
+            bs._append_note(payment, "reversal needs independent gateway verification")
+            db.commit()
+        else:
+            bs.mark_refund_review(db, payment, "reversal needs independent gateway verification")
+        return {"received": True, "matched": True, "refund": "needs_review"}
     expected_minor = int(payment.amount) * 100
     amount_minor = gw.kashier_amount_minor(data.get("amount"))
     if event in ("void", "reversal"):

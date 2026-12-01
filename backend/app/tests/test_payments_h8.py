@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.models.payment import Payment
+from app.models.user import User
 from app.services import billing_service as bs
 from app.services import cancellations
 from app.services import payment_gateways as gw
@@ -48,6 +49,17 @@ def km(env, monkeypatch):
     monkeypatch.setattr(gw, "kashier_configured", lambda: True)
     monkeypatch.setattr(gw, "kashier_create_checkout", fake_checkout)
     monkeypatch.setattr(gw, "kashier_session_payment", fake_lookup)
+    def fake_transaction_details(transaction_id):
+        try:
+            operation, reference = transaction_id.split(":", 1)
+        except ValueError as exc:
+            raise gw.GatewayError("transaction not found") from exc
+        if operation not in ("refund", "partial_refund", "void", "reversal"):
+            raise gw.GatewayError("transaction not found")
+        return {"transactionId": transaction_id, "merchantOrderId": reference,
+                "currency": "EGP", "transactions": [{"transactionId": transaction_id,
+                                               "operation": operation, "status": "SUCCESS"}]}
+    monkeypatch.setattr(gw, "kashier_transaction_details", fake_transaction_details)
     return client, Session, calls, sessions
 
 
@@ -97,6 +109,34 @@ def test_signature_string_follows_kashier_docs():
             "channel": "online | e-commerce", "notSigned": "x"}
     # Sorted keys, values URL-encoded (the docs' own example: "online | e-commerce").
     assert gw.kashier_signature_string(data) == "amount=11334&channel=online%20%7C%20e-commerce&status=SUCCESS"
+
+
+def test_transaction_lookup_reads_provider_response_without_following_webhook_url(monkeypatch):
+    monkeypatch.setenv("KASHIER_MODE", "test")
+    monkeypatch.setenv("KASHIER_SECRET_KEY", "dummy-secret")
+    monkeypatch.setenv("KASHIER_API_KEY", "dummy-api")
+    observed = {}
+
+    class Response:
+        status_code = 200
+        content = b"{}"
+
+        @staticmethod
+        def json():
+            return {"body": {"transactionId": "TX-1", "merchantOrderId": "oiq-test",
+                             "transactions": [{"transactionId": "TX-1", "operation": "refund", "status": "SUCCESS"}]}}
+
+    def fake_get(url, headers, timeout):
+        observed.update(url=url, headers=headers, timeout=timeout)
+        return Response()
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    detail = gw.kashier_transaction_details("TX-1")
+    assert detail["transactions"][0]["operation"] == "refund"
+    assert observed["url"] == "https://test-api.kashier.io/v2/aggregator/transactions/TX-1"
+    assert observed["headers"]["Authorization"] == "dummy-secret"
+    with pytest.raises(gw.GatewayError):
+        gw.kashier_transaction_details("x" * 129)
 
 
 def test_signature_must_cover_every_field_the_server_reads(env):
@@ -347,10 +387,11 @@ def test_kashier_void_and_full_refund_reverse_partial_is_flagged(km):
         r = _kashier_send(client, _kashier_data(ref, status=status, kashierOrderId=order), event="refund")
         assert "ignored" in r.json()
     # A partial refund keeps the plan and is flagged for an admin.
-    r = _kashier_send(client, _kashier_data(ref, amount="50.00", kashierOrderId=order), event="partial_refund")
+    r = _kashier_send(client, _kashier_data(ref, amount="50.00", kashierOrderId=order,
+                                             transactionId=f"partial_refund:{ref}"), event="partial_refund")
     assert r.json()["refund"] == "refund_review" and get_user(Session, uid).plan_tier == "pro"
     # The full refund (matched by the Kashier order even without our reference) takes it back.
-    data = _kashier_data(None, kashierOrderId=order, transactionId="TX-R1")
+    data = _kashier_data(None, kashierOrderId=order, transactionId=f"refund:{ref}")
     r = _kashier_send(client, data, event="refund")
     assert r.json()["refund"] == "refunded" and get_user(Session, uid).plan_tier == "free"
     # A late "pay" replay never brings it back.
@@ -359,7 +400,7 @@ def test_kashier_void_and_full_refund_reverse_partial_is_flagged(km):
 
     uid2, h2 = make_user(Session, "void2@t.com")
     ref2 = _pay(client, h2)
-    assert _kashier_send(client, _kashier_data(ref2), event="void").json()["refund"] == "refunded"
+    assert _kashier_send(client, _kashier_data(ref2, transactionId=f"void:{ref2}"), event="void").json()["refund"] == "refunded"
     assert get_user(Session, uid2).plan_tier == "free"
     assert _kashier_send(client, _kashier_data("oiq_" + "f" * 32, kashierOrderId="none"), event="void").json()["matched"] is False
 
@@ -370,9 +411,89 @@ def test_refunding_one_renewal_keeps_the_other_month(km):
     _pay(client, h)
     ref2 = _pay(client, h)
     before = get_user(Session, uid).plan_expires_at
-    _kashier_send(client, _kashier_data(ref2), event="reversal")
+    _kashier_send(client, _kashier_data(ref2, transactionId=f"reversal:{ref2}"), event="reversal")
     u = get_user(Session, uid)
     assert u.plan_tier == "pro" and (before - u.plan_expires_at).days == 30
+
+
+def test_full_reversal_before_pay_is_terminal_even_if_pay_arrives_later(km):
+    client, Session, _, sessions = km
+    uid, h = make_user(Session, "reversed-before-pay@t.com")
+    ref = _checkout(client, h).json()["reference"]
+    reversal = _kashier_send(client, _kashier_data(ref, transactionId=f"void:{ref}"), event="void")
+    assert reversal.status_code == 200
+    assert reversal.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert _kashier_send(client, _kashier_data(ref), event="pay").json()["status"] == "refunded"
+    sessions["s-1"] = {"status": "PAID", "merchantOrderId": ref, "amount": "199.00", "currency": "EGP"}
+    assert client.get(f"{API}/payments/{ref}", headers=h).json()["status"] == "refunded"
+    assert get_user(Session, uid).plan_tier == "free"
+    # The final reversal releases the unresolved checkout slot for a new payment.
+    assert _checkout(client, h).status_code == 200
+
+
+def test_relabelled_pay_as_refund_never_removes_entitlement(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "relabelled-event@t.com")
+    ref = _pay(client, h)
+    # The signed data is a pay transaction. Only the unsigned outer event was changed.
+    result = _kashier_send(client, _kashier_data(ref), event="refund")
+    assert result.json()["refund"] == "needs_review"
+    assert _payment(Session, ref).status == "refund_review"
+    assert get_user(Session, uid).plan_tier == "pro"
+
+
+def test_unverified_pending_reversal_blocks_late_pay_for_manual_review(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "unverified-reversal@t.com")
+    ref = _checkout(client, h).json()["reference"]
+    result = _kashier_send(client, _kashier_data(ref), event="reversal")
+    assert result.json()["refund"] == "needs_review"
+    assert _payment(Session, ref).status == "refund_review"
+    assert _kashier_send(client, _kashier_data(ref), event="pay").json()["status"] == "refund_review"
+    assert get_user(Session, uid).plan_tier == "free"
+
+
+def test_verified_reversal_after_pending_review_keeps_earlier_paid_plan(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "pending-review-plan@t.com")
+    _pay(client, h)
+    original_expiry = get_user(Session, uid).plan_expires_at
+    ref = _checkout(client, h).json()["reference"]
+
+    assert _kashier_send(client, _kashier_data(ref), event="refund").json()["refund"] == "needs_review"
+    assert _payment(Session, ref).status == "refund_review"
+    assert _payment(Session, ref).paid_at is None
+    result = _kashier_send(client, _kashier_data(ref, transactionId=f"refund:{ref}"), event="refund")
+
+    assert result.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert get_user(Session, uid).plan_expires_at == original_expiry
+
+
+def test_verified_reversal_after_pending_review_keeps_other_addon_balance(km):
+    client, Session, _, _ = km
+    uid, h = make_user(Session, "pending-review-addon@t.com")
+    _pay(client, h)
+    update_user(Session, uid, bonus_exams=10)
+    # Add-on checkout is currently disabled, but historical gateway payments can still
+    # receive delayed callbacks. Keep an unrelated, already-paid add-on balance intact.
+    db = Session()
+    pending = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=10,
+                      amount=50, currency="EGP", provider="kashier", status="pending")
+    db.add(pending)
+    db.commit()
+    ref = pending.reference
+    db.close()
+    amount = "50.00"
+
+    assert _kashier_send(client, _kashier_data(ref, amount=amount), event="refund").json()["refund"] == "needs_review"
+    result = _kashier_send(client, _kashier_data(ref, amount=amount,
+                                                transactionId=f"refund:{ref}"), event="refund")
+
+    assert result.json()["refund"] == "not_paid"
+    assert _payment(Session, ref).status == "refunded"
+    assert get_user(Session, uid).bonus_exams == 10
 
 
 def test_renewals_and_plan_changes_still_work(km):
@@ -500,7 +621,8 @@ def test_request_decision_and_execution_times_stay_separate(km):
     p = _payment(Session, ref)
     assert p.status == "refunded" and p.refunded_amount_minor == done["refund_amount_minor"]
     # Kashier's own refund webhook arriving afterwards changes nothing more.
-    _kashier_send(client, _kashier_data(ref, amount="50.00", kashierOrderId=f"ko-{ref[-6:]}"), event="partial_refund")
+    _kashier_send(client, _kashier_data(ref, amount="50.00", kashierOrderId=f"ko-{ref[-6:]}",
+                                        transactionId=f"partial_refund:{ref}"), event="partial_refund")
     assert _payment(Session, ref).status == "refunded"
     assert get_user(Session, uid).plan_tier == "free"
 
@@ -682,6 +804,51 @@ def test_pause_freezes_add_on_exams_and_blocks_new_exams(km):
     u = get_user(Session, uid)
     assert u.bonus_exams == 7 and u.plan_tier == "pro"
     assert new_exam(client, h).status_code == 200
+
+
+def test_refund_during_open_cancellation_cannot_restore_refunded_entitlements(km):
+    client, Session, _, _ = km
+    uid, h, plan_ref = _subscribed(client, Session, "cancel-refund-race@t.com")
+    addon = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=10,
+                    amount=79, currency="EGP", provider="kashier", status="paid", paid_at=utcnow())
+    with Session() as db:
+        db.add(addon)
+        db.get(User, uid).bonus_exams = 10
+        db.commit()
+        addon_ref = addon.reference
+    ah = _admin(Session)
+    c = _record(client, ah, uid, utcnow())
+    assert _kashier_send(client, _kashier_data(addon_ref, amount="79.00", transactionId=f"refund:{addon_ref}"), event="refund").json()["refund"] == "refunded"
+    with Session() as db:
+        from app.models.billing_cancellation import BillingCancellationRequest
+        assert db.get(BillingCancellationRequest, c["id"]).bonus_exams_frozen == 0
+    # A refunded plan term makes the original saved plan snapshot stale.
+    assert _kashier_send(client, _kashier_data(plan_ref, transactionId=f"refund:{plan_ref}"), event="refund").json()["refund"] == "refunded"
+    decision = client.post(f"{API}/admin/cancellation-requests/{c['id']}/decision", headers=ah,
+                           json={"decision": "resolved", "note": "lecturer stays"})
+    assert decision.status_code == 409
+    assert get_user(Session, uid).plan_tier == "free"
+    assert get_user(Session, uid).bonus_exams == 0
+
+
+def test_resolving_cancellation_restores_only_unreversed_addon_balance(km):
+    client, Session, _, _ = km
+    uid, h, _ = _subscribed(client, Session, "cancel-addon-refund@t.com")
+    with Session() as db:
+        db.get(User, uid).bonus_exams = 10
+        addon = Payment(user_id=uid, kind="addon", plan_id="pro", addon_exams=4,
+                        amount=79, currency="EGP", provider="kashier", status="paid", paid_at=utcnow())
+        db.add(addon)
+        db.commit()
+        addon_ref = addon.reference
+    ah = _admin(Session)
+    c = _record(client, ah, uid, utcnow())
+    assert _kashier_send(client, _kashier_data(addon_ref, amount="79.00", transactionId=f"refund:{addon_ref}"), event="refund").json()["refund"] == "refunded"
+    decision = client.post(f"{API}/admin/cancellation-requests/{c['id']}/decision", headers=ah,
+                           json={"decision": "resolved", "note": "lecturer stays"})
+    assert decision.status_code == 200
+    assert get_user(Session, uid).plan_tier == "pro"
+    assert get_user(Session, uid).bonus_exams == 6
 
 
 def test_final_cancellation_keeps_add_on_balance_frozen_and_out_of_the_refund(km):

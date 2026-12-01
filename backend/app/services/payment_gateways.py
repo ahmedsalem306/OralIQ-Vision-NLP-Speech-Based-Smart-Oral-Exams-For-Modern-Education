@@ -207,6 +207,25 @@ def kashier_session_payment(session_id: str) -> Dict[str, Any]:
     return data
 
 
+def kashier_transaction_details(transaction_id: str) -> Dict[str, Any]:
+    """Read an operation from Kashier itself; webhook `event` is outside data.signatureKeys."""
+    if not transaction_id or len(str(transaction_id)) > 128:
+        raise GatewayError("Kashier transaction lookup: invalid transaction id")
+    host = KASHIER_HOSTS[kashier_mode() or "test"]
+    try:
+        resp = httpx.get(f"{host}/v2/aggregator/transactions/{quote(str(transaction_id), safe='')}",
+                         headers=_kashier_headers(), timeout=15)
+    except httpx.HTTPError as e:
+        raise GatewayError(f"Kashier unreachable: {type(e).__name__}") from e
+    if resp.status_code >= 300:
+        raise GatewayError(f"Kashier transaction lookup failed ({resp.status_code})")
+    body = resp.json() if resp.content else {}
+    data = body.get("body") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        raise GatewayError("Kashier transaction lookup: no body")
+    return data
+
+
 def _kashier_value(value: Any) -> str:
     if value is None:
         return ""
